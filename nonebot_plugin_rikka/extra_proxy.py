@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import importlib
 import inspect
 import re
 import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
+from weakref import WeakValueDictionary
 
 from nonebot import logger
 
@@ -47,11 +51,30 @@ async def _run_extra_function(func: Callable, *args):
     return result
 
 
-def _call_workflow(workflow: Callable, qr_code: str, user_id: str | None = None):
-    """调用 extra 工作流；旧版 extra 没有 user_id 参数时退回旧签名。"""
-    if user_id and "user_id" in inspect.signature(workflow).parameters:
-        return workflow(qr_code, user_id=user_id)
-    return workflow(qr_code)
+_user_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
+@asynccontextmanager
+async def user_task_lock(user_id: str | None) -> AsyncIterator[None]:
+    """同一用户的任务串行执行。未提供用户 ID 时直接执行。"""
+    if not user_id:
+        yield
+        return
+
+    lock = _user_locks.get(user_id)
+    if lock is None:
+        lock = _user_locks[user_id] = asyncio.Lock()
+    async with lock:
+        yield
+
+
+async def _run_user_task(module_name: str, attr: str, user_id: str | None, *args: Any) -> Any:
+    async with user_task_lock(user_id):
+        workflow = _load_extra_attr(module_name, attr)
+        result = workflow(*args)
+        if inspect.isawaitable(result):
+            return await result
+        return result
 
 
 async def run_extend_score_workflow(qr_code: str) -> list[dict[str, Any]]:
@@ -67,19 +90,13 @@ async def run_extend_score_workflow(qr_code: str) -> list[dict[str, Any]]:
 async def run_extend_ticket_workflow(qr_code: str, user_id: str | None = None) -> None:
     """Proxy to nonebot-plugin-rikka-extra.ticket.run_workflow"""
 
-    workflow = _load_extra_attr("ticket", "run_workflow")
-    result = _call_workflow(workflow, qr_code, user_id)
-    if inspect.isawaitable(result):
-        await result
+    await _run_user_task("ticket", "run_workflow", user_id, qr_code)
 
 
 async def run_unlock_workflow(qr_code: str, user_id: str | None = None) -> None:
     """Proxy to nonebot-plugin-rikka-extra.unlock_all.run_workflow"""
 
-    workflow = _load_extra_attr("unlock_all", "run_workflow")
-    result = _call_workflow(workflow, qr_code, user_id)
-    if inspect.isawaitable(result):
-        await result
+    await _run_user_task("unlock_all", "run_workflow", user_id, qr_code)
 
 
 async def run_give_collectible_workflow(
@@ -87,12 +104,7 @@ async def run_give_collectible_workflow(
 ) -> dict[str, Any]:
     """Proxy to nonebot-plugin-rikka-extra.collectibles.run_workflow"""
 
-    workflow = _load_extra_attr("collectibles", "run_workflow")
-    parameters = inspect.signature(workflow).parameters
-    kwargs = {"user_id": user_id} if user_id and "user_id" in parameters else {}
-    result = workflow(qr_code, kind, item_id, **kwargs)
-    if inspect.isawaitable(result):
-        result = await result
+    result = await _run_user_task("collectibles", "run_workflow", user_id, qr_code, kind, item_id)
     if not isinstance(result, dict):
         raise RuntimeError("run_workflow 返回结果格式异常")
     return result
@@ -101,22 +113,14 @@ async def run_give_collectible_workflow(
 async def run_map_workflow(qr_code: str, query: str, user_id: str | None = None) -> dict[str, Any]:
     """Proxy to nonebot-plugin-rikka-extra.map_runner.run_workflow"""
 
-    workflow = _load_extra_attr("map_runner", "run_workflow")
-    parameters = inspect.signature(workflow).parameters
-    kwargs = {"user_id": user_id} if user_id and "user_id" in parameters else {}
-    result = workflow(qr_code, query, **kwargs)
-    if inspect.isawaitable(result):
-        result = await result
+    result = await _run_user_task("map_runner", "run_workflow", user_id, qr_code, query)
     if not isinstance(result, dict):
         raise RuntimeError("run_workflow 返回结果格式异常")
     return result
 
 
-async def run_extent_force_logout(qr_code: str, user_id: str | None = None):
-    func = _load_extra_attr("logout", "force_logout")
-    result = _call_workflow(func, qr_code, user_id)
-    if inspect.isawaitable(result):
-        await result
+async def run_extent_force_logout(qr_code: str, user_id: str | None = None) -> None:
+    await _run_user_task("logout", "force_logout", user_id, qr_code)
 
 
 async def get_maistatus(
