@@ -55,6 +55,7 @@ from .extra_proxy import (
     run_extend_ticket_workflow,
     run_extent_force_logout,
     run_give_collectible_workflow,
+    run_map_workflow,
     run_unlock_workflow,
 )
 from .functions.analysis import get_player_strength
@@ -423,6 +424,20 @@ alconna_give = on_alconna(
         Args["item_id", int],
         Args["qr_code", str],
         meta=CommandMeta("[舞萌DX]发放收藏品", usage=".give <类型> <物品ID> <qr_code>"),
+    ),
+    priority=10,
+    block=True,
+    rule=to_me(),
+    permission=lambda: config.enable_arcade_write,
+)
+
+alconna_map = on_alconna(
+    Alconna(
+        COMMAND_PREFIXES,
+        "map",
+        Args["map_query", str],
+        Args["qr_code", str],
+        meta=CommandMeta("[舞萌DX]跑图", usage=".map <地图ID|名称> <qr_code>"),
     ),
     priority=10,
     block=True,
@@ -886,8 +901,9 @@ async def handle_help(event: Event):
         f".import [divingfish] <qr_code> 导入游玩次数或同步到水鱼 {'当前不可用' if not config.enable_arcade_provider else ''}\n"
         f"{'.ticket <qr_code> 发送六倍票' if not config.enable_arcade_write else ''}\n"
         f"{'.logout <qr_code> 尝试强制登出' if not config.enable_arcade_write else ''}\n"
-        f"{'.unlock <qr_code> 解锁新框紫铺\n' if not config.enable_arcade_write else '\n'}\n"
-        f"{'.give <类型> <物品ID> <qr_code> 发放收藏品\n' if not config.enable_arcade_write else '\n'}\n"
+        f"{'.unlock <qr_code> 解锁新框紫铺\n' if not config.enable_arcade_write else ''}\n"
+        f"{'.give <类型> <物品ID> <qr_code> 发放收藏品\n' if not config.enable_arcade_write else ''}\n"
+        f"{'.map <地图ID|名称> <qr_code> 跑图\n' if not config.enable_arcade_write else ''}\n"
         "--- 中二节奏 ---\n"
         ".chu help 获取中二相关指令列表\n"
         ".chu b30 获取玩家 Best 30\n"
@@ -1403,7 +1419,39 @@ async def handle_source(
     await _send_message(user_id, f"已将默认查分器设置为: {provider.result} ⭐", finish=True)
 
 
-@alconna_b50.handle()
+@alconna_mai.assign("runmap")
+@catch_exception()
+async def handle_mai_runmap(
+    event: Event,
+    map_query: Match[str] = AlconnaMatch("map_query"),
+    qr_code: Match[str] = AlconnaMatch("qr_code"),
+):
+    user_id = event.get_user_id()
+
+    if not config.enable_arcade_write:
+        await _send_message(user_id, "机台写操作未开启", finish=True)
+        return
+    if not config.enable_arcade_provider:
+        await _send_message(user_id, "机台源不可用，无法执行该操作", finish=True)
+        return
+    if not map_query.available or not map_query.result:
+        await _send_message(user_id, "请提供地图: .mai runmap <地图ID|名称> <qr_code>", finish=True)
+        return
+    if not qr_code.available or not qr_code.result:
+        await _send_message(user_id, "请提供二维码: .mai runmap <地图ID|名称> <qr_code>", finish=True)
+        return
+
+    await _send_message(user_id, "正在跑图，请稍候...")
+    result = await run_map_workflow(qr_code.result, map_query.result, user_id=user_id)
+    # action = "新增" if result.get("is_new") else "更新"
+    distance = int(result["distance"] or 0) // 1000
+    await _send_message(
+        user_id,
+        f"{result['map_name']} 跑图完成（里程 {distance:3,}、物品 {result['added_items']} 项、角色 {result['added_characters']} 个）\n",
+        finish=True,
+    )
+
+
 @alconna_mai.assign("chart")
 @catch_exception()
 async def handle_mai_chart(
@@ -1443,6 +1491,7 @@ async def handle_mai_chart(
     )
 
 
+@alconna_b50.handle()
 @alconna_mai.assign("b50")
 @catch_exception()
 async def handle_mai_b50(

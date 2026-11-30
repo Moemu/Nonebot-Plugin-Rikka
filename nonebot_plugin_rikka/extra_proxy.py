@@ -98,6 +98,20 @@ async def run_give_collectible_workflow(
     return result
 
 
+async def run_map_workflow(qr_code: str, query: str, user_id: str | None = None) -> dict[str, Any]:
+    """Proxy to nonebot-plugin-rikka-extra.map_runner.run_workflow"""
+
+    workflow = _load_extra_attr("map_runner", "run_workflow")
+    parameters = inspect.signature(workflow).parameters
+    kwargs = {"user_id": user_id} if user_id and "user_id" in parameters else {}
+    result = workflow(qr_code, query, **kwargs)
+    if inspect.isawaitable(result):
+        result = await result
+    if not isinstance(result, dict):
+        raise RuntimeError("run_workflow 返回结果格式异常")
+    return result
+
+
 async def run_extent_force_logout(qr_code: str, user_id: str | None = None):
     func = _load_extra_attr("logout", "force_logout")
     result = _call_workflow(func, qr_code, user_id)
