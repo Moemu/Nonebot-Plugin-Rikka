@@ -899,11 +899,11 @@ async def handle_help(event: Event):
         ".netupdate download [版本] 下载全部机台更新包（管理员）\n"
         f".推分推荐 生成随机推分曲目 {'(当前不可用)' if not SONG_TAGS_DATA_AVAILABLE else ''}\n"
         f".import [divingfish] <qr_code> 导入游玩次数或同步到水鱼 {'当前不可用' if not config.enable_arcade_provider else ''}\n"
-        f"{'.ticket <qr_code> 发送六倍票' if not config.enable_arcade_write else ''}\n"
-        f"{'.logout <qr_code> 尝试强制登出' if not config.enable_arcade_write else ''}\n"
-        f"{'.unlock <qr_code> 解锁新框紫铺\n' if not config.enable_arcade_write else ''}\n"
-        f"{'.give <类型> <物品ID> <qr_code> 发放收藏品\n' if not config.enable_arcade_write else ''}\n"
-        f"{'.map <地图ID|名称> <qr_code> 跑图\n' if not config.enable_arcade_write else ''}\n"
+        f"{'.ticket <qr_code> 发送六倍票\n' if config.enable_arcade_write else ''}"
+        f"{'.logout <qr_code> 尝试强制登出\n' if config.enable_arcade_write else ''}"
+        f"{'.unlock <qr_code> 解锁新框紫铺\n' if config.enable_arcade_write else ''}"
+        f"{'.give <类型> <物品ID> <qr_code> 发放收藏品\n' if config.enable_arcade_write else ''}"
+        f"{'.map <地图ID|名称> <qr_code> 跑图\n' if config.enable_arcade_write else ''}"
         "--- 中二节奏 ---\n"
         ".chu help 获取中二相关指令列表\n"
         ".chu b30 获取玩家 Best 30\n"
@@ -995,6 +995,7 @@ async def handle_bind_help(event: Event):
 
     help_text = (
         "查分器绑定帮助:\n"
+        ".bind 显示绑定信息和帮助文本\n"
         ".bind lxns <落雪咖啡屋的个人 API 密钥> 绑定落雪咖啡屋查分器\n"
         ".bind divingfish 绑定水鱼查分器\n"
     )
@@ -1094,7 +1095,7 @@ async def handle_import_divingfish(
 
     # 检查是否绑定了水鱼
     bind_info = await UserBindInfoORM.get_user_bind_info(db_session, user_id)
-    if not bind_info or bind_info.diving_fish_oauth:
+    if not bind_info or not bind_info.diving_fish_oauth:
         await _send_message(user_id, "未绑定水鱼查分器，请使用 `.bind divingfish` 进行绑定", finish=True)
         return
 
