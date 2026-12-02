@@ -29,6 +29,8 @@ from .._schema import (
 COMBO_ID_TO_NAME = ["", "fc", "fcp", "ap", "app"]
 SYNC_ID_TO_NAME = ["", "fs", "fsp", "fsd", "fsdp", "sync"]
 
+DIVINGFISH_SCOPE = "prober.profile.read prober.records.read prober.records.write"
+
 
 class DivingFishCharts(TypedDict):
     sd: list[dict]
@@ -93,6 +95,10 @@ class DivingFishScoreProvider(BaseScoreProvider[DivingFishParams]):
         self._access_token_cache = maimai_client._cache
         self._oauth_token_namespace = _divingfish_provider.oauth_token_namespace
 
+    def _build_headers(self, auth_token: Optional[str]) -> dict:
+        """构造请求头，子类可覆盖以适配不同鉴权字段。"""
+        return {"Authorization": f"Bearer {auth_token}"} if auth_token else {}
+
     @staticmethod
     def check_divingfish_configure():
         if config.divingfish_client_id and config.divingfish_client_secret:
@@ -143,7 +149,7 @@ class DivingFishScoreProvider(BaseScoreProvider[DivingFishParams]):
             data={
                 "client_id": config.divingfish_client_id,
                 "client_secret": config.divingfish_client_secret,
-                "scope": "prober.profile.read prober.records.read prober.records.write",
+                "scope": DIVINGFISH_SCOPE,
                 "subject_ref": self.subject_ref(user_id),
                 "binding_label": self.mask_user(user_id),
             },
@@ -172,7 +178,7 @@ class DivingFishScoreProvider(BaseScoreProvider[DivingFishParams]):
                 "client_id": config.divingfish_client_id,
                 "client_secret": config.divingfish_client_secret,
                 "subject": "ref:" + self.subject_ref(user_id),
-                "scope": "prober.records.read",
+                "scope": DIVINGFISH_SCOPE,
             },
             timeout=10,
         )
@@ -214,10 +220,11 @@ class DivingFishScoreProvider(BaseScoreProvider[DivingFishParams]):
         """
         获取玩家信息(水鱼不支持获取收藏品信息)
         """
-        endpoint = "oauth/userinfo"
+        endpoint = "player/records"
         access_token = await self.access_token(params.user_id)
 
-        data: DivingFishBest50Response = await self._post_resp(endpoint, auth_token=access_token)
+        data: DivingFishPlayerRecordsResponse = await self._get_resp(endpoint, auth_token=access_token)
+
         return PlayerMaiInfo(data["nickname"], data["rating"], 0, 0)
 
     async def fetch_player_b50(self, params: DivingFishParams) -> PlayerMaiB50:
