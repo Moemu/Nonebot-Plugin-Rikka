@@ -345,12 +345,12 @@ class ScoreBaseImage:
             )
             if max_dx_score is not None:
                 self._tb.draw(
-                    x + 211,
+                    x + 255,
                     y + 65,
                     15,
                     f"{info.dx_score}/{max_dx_score}",
                     self.t_color[info.song_difficulty.value],
-                    anchor="mm",
+                    anchor="rm",
                 )
             song_level_string = "{:.1f}".format(info.song_level_value) if info.song_level_value else info.song_level
             self._tb.draw(
