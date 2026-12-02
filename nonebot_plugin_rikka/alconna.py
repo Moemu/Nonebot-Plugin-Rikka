@@ -1291,7 +1291,7 @@ async def handle_logout(
 
 @alconna_unlock.handle()
 @catch_exception()
-async def handle_rikka_unlock(
+async def handle_unlock(
     event: Event,
     qr_code: Match[str] = AlconnaMatch("qr_code"),
 ):
@@ -1345,7 +1345,7 @@ def _parse_collectible_kind(raw: str) -> int | None:
 
 @alconna_give.handle()
 @catch_exception()
-async def handle_rikka_give(
+async def handle_give(
     event: Event,
     kind: Match[str] = AlconnaMatch("kind"),
     item_id: Match[int] = AlconnaMatch("item_id"),
@@ -2668,6 +2668,7 @@ async def handle_rikka(db_session: async_scoped_session, event: Event):
         f"机台写入支持: {'已启用' if config.enable_arcade_write else '未启用'}\n"
         f"标签数据: {'已启用' if SONG_TAGS_DATA_AVAILABLE else '未启用'}\n"
         f"状态页支持: {'已启用' if config.maistatus_url else '未启用'}\n"
+        f"插件地址: https://github.com/Moemu/Nonebot-Plugin-Rikka"
     )
 
     await _send_message(event.get_user_id(), message)
