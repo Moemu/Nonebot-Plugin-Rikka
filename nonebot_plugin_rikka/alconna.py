@@ -658,6 +658,12 @@ alconna_mai = on_alconna(
             Args["arg", AllParam(str)],
             help_text="[舞萌DX]获取指定条件的成绩列表 /mai scorelist <level|ach|diff> [page]",
         ),
+        Subcommand(
+            "runmap",
+            Args["map_query", str],
+            Args["qr_code", str],
+            help_text="[舞萌DX]跑图 /mai runmap <map> <qr_code>",
+        ),
         meta=CommandMeta(
             "[舞萌DX] 舞萌相关指令",
             usage="/mai help",
