@@ -3,6 +3,7 @@ import sys
 import time
 from contextvars import ContextVar
 from importlib.metadata import PackageNotFoundError, version
+from typing import TYPE_CHECKING
 
 from nonebot import logger
 from nonebot.adapters import Event
@@ -15,7 +16,17 @@ from .database.crud import ChuSongORM
 from .models.chu_song import ChuSong
 from .models.song import MaiSong
 
+if TYPE_CHECKING:
+    from loguru import Record
+
 event_context: ContextVar[Event] = ContextVar("event")
+
+
+def _is_rikka_record(record: "Record") -> bool:
+    """判断日志是否来自本插件。"""
+
+    name = record["name"]
+    return name is not None and (name == "nonebot_plugin_rikka" or name.startswith("nonebot_plugin_rikka."))
 
 
 def init_logger():
@@ -27,9 +38,14 @@ def init_logger():
 
     log_file_path = f"{log_dir}/{time.strftime('%Y-%m-%d')}.log"
 
-    # 移除 NoneBot 默认的日志处理器
-    try:
-        logger.remove(logger_id)
+    if config.override_global_logger:
+        # 移除 NoneBot 默认的日志处理器
+        try:
+            logger.remove(logger_id)
+        except ValueError:
+            logger.debug("日志处理器已存在，跳过初始化")
+            return
+
         # 添加新的日志处理器
         logger.add(
             sys.stdout,
@@ -40,17 +56,15 @@ def init_logger():
             colorize=True,
         )
 
-        logger.add(
-            log_file_path,
-            level="DEBUG",
-            format="[{time:YYYY-MM-DD HH:mm:ss}] [{level}] {function}: {message}",
-            encoding="utf-8",
-            rotation="1 day",
-            retention="7 days",
-        )
-    # 如果遇到其他日志处理器已处理，则跳过
-    except ValueError:
-        logger.debug("日志处理器已存在，跳过初始化")
+    logger.add(
+        log_file_path,
+        level="DEBUG",
+        format="[{time:YYYY-MM-DD HH:mm:ss}] [{level}] {function}: {message}",
+        encoding="utf-8",
+        rotation="1 day",
+        retention="7 days",
+        filter=None if config.override_global_logger else _is_rikka_record,
+    )
 
 
 def get_version() -> str:

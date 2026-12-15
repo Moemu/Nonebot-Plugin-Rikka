@@ -7,7 +7,9 @@ from pydantic import BaseModel, Field, validator
 
 class Config(BaseModel):
     log_level: str = "debug"
-    """日志等级"""
+    """接管全局日志时的控制台日志等级"""
+    override_global_logger: bool = False
+    """是否接管 NoneBot 全局日志处理器（会移除默认处理器并改写全局控制台格式，仅建议单 Rikka Bot 环境开启）"""
     add_alias_need_admin: bool = True
     """添加别名需要管理员权限"""
     static_resource_path: str = str(Path() / "static")

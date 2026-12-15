@@ -133,6 +133,8 @@
 | 配置项                         | 说明                                                         | 类型                        | 默认值                                   |
 | ------------------------------ | ------------------------------------------------------------ | --------------------------- | ---------------------------------------- |
 | `add_alias_need_admin`         | 添加别名需要管理员权限                                       | `bool`                      | `True`                                   |
+| `log_level`                    | 接管全局日志时的控制台日志等级；未接管时由 NoneBot 全局配置决定 | `str`                       | `debug`                                  |
+| `override_global_logger`       | 是否接管 NoneBot 全局日志处理器（会移除默认处理器并改写全局控制台格式，仅建议单 Rikka Bot 环境开启） | `bool`                      | `False`                                  |
 | `static_resource_path`         | 自定义静态资源路径（该目录下至少存在 `mai` 文件夹）          | `str`                       | `static`                                 |
 | `lxns_developer_api_key`       | 落雪咖啡屋开发者密钥（两个开发者密钥二选一）                 | `Optional[str]`             | `None`                                   |
 | `divingfish_developer_api_key` | 水鱼查分器开发者密钥                                         | `Optional[str]`             | `None`                                   |
