@@ -5,6 +5,8 @@ from sqlalchemy import ForeignKey, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from typing_extensions import Literal, TypedDict
 
+from ..models.queue import DEFAULT_CLOSE_TIME, DEFAULT_OPEN_TIME
+
 
 class SongDifficulties(TypedDict):
     standard: list
@@ -100,3 +102,32 @@ class LocationSubscription(Model):
     """订阅的关键词"""
     group_id: Mapped[Optional[str]] = mapped_column(String, nullable=True, default=None)
     """可选群组 ID，如果存在则向群组发送消息"""
+
+
+class QueueStore(Model):
+    """群聊内的排卡店铺配置"""
+
+    __tablename__ = "nonebot_plugin_rikka_queuestore"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    group_scope: Mapped[str] = mapped_column(String, nullable=False, index=True)
+    """群聊作用域，用于隔离不同群聊的同名店铺"""
+    name: Mapped[str] = mapped_column(String, nullable=False)
+    aliases: Mapped[str] = mapped_column(String, nullable=False, default="[]")
+    open_time: Mapped[str] = mapped_column(String, nullable=False, default=DEFAULT_OPEN_TIME)
+    close_time: Mapped[str] = mapped_column(String, nullable=False, default=DEFAULT_CLOSE_TIME)
+    machines: Mapped[str] = mapped_column(String, nullable=False, default="[]")
+    is_default: Mapped[bool] = mapped_column(nullable=False, default=False)
+
+
+class QueueReport(Model):
+    """店铺排卡报卡记录"""
+
+    __tablename__ = "nonebot_plugin_rikka_queuereport"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    store_id: Mapped[int] = mapped_column(ForeignKey("nonebot_plugin_rikka_queuestore.id"), nullable=False, index=True)
+    timestamp: Mapped[int] = mapped_column(Integer, nullable=False)
+    """Unix 时间戳（秒，UTC）"""
+    count: Mapped[int] = mapped_column(Integer, nullable=False)
+    reporter_id: Mapped[str] = mapped_column(String, nullable=False)

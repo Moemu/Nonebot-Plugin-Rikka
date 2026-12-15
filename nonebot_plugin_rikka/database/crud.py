@@ -4,13 +4,23 @@ from typing import TYPE_CHECKING, Literal, Optional, Sequence
 
 from nonebot import logger
 from nonebot_plugin_orm import async_scoped_session
-from sqlalchemy import select, update
+from sqlalchemy import delete, func, select, update
 
 from ..models.chu_song import (
     ChuSong,
     ChuSongDifficulties,
     ChuSongDifficulty,
     ChuSongNotes,
+)
+from ..models.queue import (
+    DEFAULT_CLOSE_TIME,
+    DEFAULT_OPEN_TIME,
+    QUEUE_GAME_KEYWORDS,
+    QueueMachine,
+    dump_aliases,
+    dump_machines,
+    parse_aliases,
+    parse_machines,
 )
 from ..models.song import (
     MaiSong,
@@ -25,6 +35,8 @@ from .orm_models import (
     LocationSubscription,
     MaiPlayCount,
     MaiSongAlias,
+    QueueReport,
+    QueueStore,
     UserBindInfo,
 )
 from .orm_models import MaiSong as MaiSongORMModel
@@ -990,3 +1002,267 @@ class LocationSubscriptionORM:
         """获取某游戏类型的全部订阅"""
         result = await session.execute(select(LocationSubscription).where(LocationSubscription.game_type == game_type))
         return list(result.scalars().all())
+
+
+class QueueStoreORM:
+    """排卡店铺管理"""
+
+    @staticmethod
+    async def get_stores_by_scope(session: async_scoped_session, group_scope: str) -> list[QueueStore]:
+        """获取某个群聊作用域下的全部店铺"""
+        result = await session.execute(
+            select(QueueStore).where(QueueStore.group_scope == group_scope).order_by(QueueStore.id)
+        )
+        return list(result.scalars().all())
+
+    @staticmethod
+    async def get_store_by_reference(
+        session: async_scoped_session, group_scope: str, reference: str
+    ) -> Optional[QueueStore]:
+        """按店铺名称或别名查找店铺"""
+        normalized = reference.strip().casefold()
+        if not normalized:
+            return None
+        for store in await QueueStoreORM.get_stores_by_scope(session, group_scope):
+            if store.name.casefold() == normalized:
+                return store
+            if any(alias.casefold() == normalized for alias in parse_aliases(store.aliases)):
+                return store
+        return None
+
+    @staticmethod
+    def _matches_machine_type(store: QueueStore, reference: str) -> bool:
+        for machine in parse_machines(store.machines):
+            machine_type = machine.type.casefold()
+            if machine_type == reference or machine_type.startswith(reference) or reference.startswith(machine_type):
+                return True
+        return False
+
+    @staticmethod
+    async def resolve_store(
+        session: async_scoped_session, group_scope: str, reference: Optional[str]
+    ) -> Optional[QueueStore]:
+        """解析报卡/查卡时使用的店铺，支持名称、别名与唯一机台类型"""
+        stores = await QueueStoreORM.get_stores_by_scope(session, group_scope)
+        if reference:
+            normalized = reference.strip().casefold()
+            for store in stores:
+                if store.name.casefold() == normalized or any(
+                    alias.casefold() == normalized for alias in parse_aliases(store.aliases)
+                ):
+                    return store
+
+            default = next((store for store in stores if store.is_default), None)
+            if default and QueueStoreORM._matches_machine_type(default, normalized):
+                return default
+
+            matched: dict[int, QueueStore] = {}
+            for store in stores:
+                if QueueStoreORM._matches_machine_type(store, normalized):
+                    matched[store.id] = store
+            if len(matched) == 1:
+                return next(iter(matched.values()))
+            if normalized in QUEUE_GAME_KEYWORDS:
+                if default:
+                    return default
+                if len(stores) == 1:
+                    return stores[0]
+            return None
+
+        default = next((store for store in stores if store.is_default), None)
+        if default:
+            return default
+        return stores[0] if len(stores) == 1 else None
+
+    @staticmethod
+    async def create_store(session: async_scoped_session, group_scope: str, name: str) -> QueueStore:
+        """创建一个新的排卡店铺，首个店铺自动设为默认店铺"""
+        name = name.strip()
+        if not name:
+            raise ValueError("店铺名称不能为空")
+        stores = await QueueStoreORM.get_stores_by_scope(session, group_scope)
+        normalized = name.casefold()
+        for store in stores:
+            if store.name.casefold() == normalized or any(
+                alias.casefold() == normalized for alias in parse_aliases(store.aliases)
+            ):
+                raise ValueError(f"店铺名称或别名已存在：{name}")
+
+        store = QueueStore(
+            group_scope=group_scope,
+            name=name,
+            aliases=dump_aliases([]),
+            open_time=DEFAULT_OPEN_TIME,
+            close_time=DEFAULT_CLOSE_TIME,
+            machines=dump_machines([]),
+            is_default=not stores,
+        )
+        session.add(store)
+        await session.commit()
+        await session.refresh(store)
+        return store
+
+    @staticmethod
+    async def delete_store(session: async_scoped_session, store: QueueStore) -> None:
+        """删除店铺及其所有历史报卡记录"""
+        await session.execute(delete(QueueReport).where(QueueReport.store_id == store.id))
+        if store.is_default:
+            stores = await QueueStoreORM.get_stores_by_scope(session, store.group_scope)
+            replacement = next((item for item in stores if item.id != store.id), None)
+            if replacement:
+                replacement.is_default = True
+        await session.delete(store)
+        await session.commit()
+
+    @staticmethod
+    async def set_default_store(session: async_scoped_session, store: QueueStore) -> None:
+        """将指定店铺设为所属群聊的默认店铺"""
+        stores = await QueueStoreORM.get_stores_by_scope(session, store.group_scope)
+        for item in stores:
+            item.is_default = item.id == store.id
+        await session.commit()
+
+    @staticmethod
+    async def add_alias(session: async_scoped_session, store: QueueStore, alias: str) -> None:
+        """为店铺添加别名"""
+        alias = alias.strip()
+        if not alias:
+            raise ValueError("别名不能为空")
+        normalized = alias.casefold()
+        stores = await QueueStoreORM.get_stores_by_scope(session, store.group_scope)
+        for item in stores:
+            if item.name.casefold() == normalized:
+                raise ValueError(f"别名与已有店铺名称重复：{alias}")
+            aliases = parse_aliases(item.aliases)
+            if any(existing.casefold() == normalized for existing in aliases):
+                raise ValueError(f"别名已存在：{alias}")
+
+        aliases = parse_aliases(store.aliases)
+        aliases.append(alias)
+        store.aliases = dump_aliases(aliases)
+        await session.commit()
+
+    @staticmethod
+    async def rename_store(session: async_scoped_session, store: QueueStore, new_name: str) -> None:
+        """修改店铺名称，移除与新名称相同的旧别名"""
+        new_name = new_name.strip()
+        if not new_name:
+            raise ValueError("店铺名称不能为空")
+        normalized = new_name.casefold()
+        stores = await QueueStoreORM.get_stores_by_scope(session, store.group_scope)
+        for item in stores:
+            if item.id == store.id:
+                continue
+            if item.name.casefold() == normalized or any(
+                alias.casefold() == normalized for alias in parse_aliases(item.aliases)
+            ):
+                raise ValueError(f"店铺名称或别名已存在：{new_name}")
+
+        aliases = [alias for alias in parse_aliases(store.aliases) if alias.casefold() != normalized]
+        store.name = new_name
+        store.aliases = dump_aliases(aliases)
+        await session.commit()
+
+    @staticmethod
+    async def set_business_hours(
+        session: async_scoped_session, store: QueueStore, open_time: str, close_time: str
+    ) -> None:
+        """设置店铺营业时间"""
+        store.open_time = open_time
+        store.close_time = close_time
+        await session.commit()
+
+    @staticmethod
+    async def set_machine_count(
+        session: async_scoped_session, store: QueueStore, machine_type: str, count: int
+    ) -> list[QueueMachine]:
+        """设置某类机台数量，数量为 0 时移除该机台类型"""
+        machine_type = machine_type.strip()
+        if not machine_type:
+            raise ValueError("机台类型不能为空")
+        machines = parse_machines(store.machines)
+        normalized = machine_type.casefold()
+        updated: list[QueueMachine] = []
+        replaced = False
+        for machine in machines:
+            if machine.type.casefold() == normalized:
+                replaced = True
+                if count > 0:
+                    updated.append(QueueMachine(type=machine.type, count=count))
+                continue
+            updated.append(machine)
+        if not replaced and count > 0:
+            updated.append(QueueMachine(type=machine_type, count=count))
+
+        store.machines = dump_machines(updated)
+        await session.commit()
+        return updated
+
+
+class QueueReportORM:
+    """排卡报卡记录管理"""
+
+    @staticmethod
+    async def get_latest_report(session: async_scoped_session, store_id: int) -> Optional[QueueReport]:
+        """获取店铺最新一条报卡记录"""
+        result = await session.execute(
+            select(QueueReport)
+            .where(QueueReport.store_id == store_id)
+            .order_by(QueueReport.timestamp.desc(), QueueReport.id.desc())
+            .limit(1)
+        )
+        return result.scalar_one_or_none()
+
+    @staticmethod
+    async def get_latest_reports(session: async_scoped_session, store_ids: Sequence[int]) -> dict[int, QueueReport]:
+        """一次查询获取多个店铺各自的最新报卡记录"""
+        if not store_ids:
+            return {}
+        ranked = (
+            select(
+                QueueReport.id.label("id"),
+                QueueReport.store_id.label("store_id"),
+                func.row_number()
+                .over(
+                    partition_by=QueueReport.store_id,
+                    order_by=(QueueReport.timestamp.desc(), QueueReport.id.desc()),
+                )
+                .label("row_number"),
+            )
+            .where(QueueReport.store_id.in_(store_ids))
+            .subquery()
+        )
+        result = await session.execute(
+            select(QueueReport).join(ranked, QueueReport.id == ranked.c.id).where(ranked.c.row_number == 1)
+        )
+        return {report.store_id: report for report in result.scalars().all()}
+
+    @staticmethod
+    async def get_reports(
+        session: async_scoped_session, store_id: int, since_timestamp: Optional[int] = None
+    ) -> list[QueueReport]:
+        """获取店铺的报卡历史"""
+        stmt = select(QueueReport).where(QueueReport.store_id == store_id)
+        if since_timestamp is not None:
+            stmt = stmt.where(QueueReport.timestamp >= since_timestamp)
+        result = await session.execute(stmt.order_by(QueueReport.timestamp))
+        return list(result.scalars().all())
+
+    @staticmethod
+    async def add_report(
+        session: async_scoped_session,
+        store: QueueStore,
+        count: int,
+        reporter_id: str,
+        timestamp: int,
+    ) -> None:
+        """写入一条报卡记录"""
+        session.add(
+            QueueReport(
+                store_id=store.id,
+                timestamp=timestamp,
+                count=count,
+                reporter_id=reporter_id,
+            )
+        )
+        await session.commit()

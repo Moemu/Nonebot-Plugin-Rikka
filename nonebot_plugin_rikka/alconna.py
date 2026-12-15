@@ -44,6 +44,9 @@ from .database import (
     MaiPlayCountORM,
     MaiSongAliasORM,
     MaiSongORM,
+    QueueReportORM,
+    QueueStore,
+    QueueStoreORM,
     UserBindInfoORM,
 )
 from .database.crud import ChuSongORM
@@ -80,9 +83,21 @@ from .functions.process import (
     get_level_process_data,
 )
 from .functions.qr_code import extract_qr_code
+from .functions.queue import (
+    QUEUE_HISTORY_WINDOW_DAYS,
+    QueuePrediction,
+    QueueQueryRequest,
+    QueueReportPoint,
+    QueueReportRequest,
+    build_queue_prediction,
+    is_queue_open,
+    parse_clock_minutes,
+    parse_queue_keyword,
+)
 from .functions.recommend_songs import get_player_raise_score_songs
 from .functions.song_tags import SONG_TAGS_DATA_AVAILABLE, get_songs_tags
 from .models.chu_song import ChuSong
+from .models.queue import parse_aliases, parse_machines
 from .models.song import MaiSong
 from .painters import (
     DrawScores,
@@ -373,6 +388,22 @@ alconna_import = on_alconna(
         Args["qr_code", str],
         meta=CommandMeta("[舞萌DX]导入游玩次数或同步成绩到查分器", usage=".import [divingfish|lxns|all] <qr_code>"),
     ),
+    priority=10,
+    block=True,
+    rule=to_me(),
+)
+
+alconna_queue = on_alconna(
+    Alconna(
+        COMMAND_PREFIXES,
+        "排卡",
+        Args["args?", AllParam(str)],
+        meta=CommandMeta(
+            "[排卡] 群聊排卡查询、报卡与店铺管理",
+            usage=".排卡 帮助",
+        ),
+    ),
+    aliases={"queue"},
     priority=10,
     block=True,
     rule=to_me(),
@@ -920,6 +951,10 @@ async def handle_help(event: Event):
         ".chu random 随机获取一首乐曲\n"
         ".chu score <乐曲ID|曲名> 获取单曲游玩情况\n"
         ".chu scorelist [等级] [页码] 获取成绩列表\n\n"
+        "--- 排卡 ---\n"
+        ".排卡 帮助 查看排卡店铺管理与趋势预测指令\n"
+        "几卡 / <店铺别名>几卡 查询当前排卡\n"
+        "<店铺别名><数量>卡 上报排卡，如 舞萌3卡\n\n"
         "--- 店铺查询 ---\n"
         ".location-mai list [num] 列出前 num 个舞萌店铺\n"
         ".location-mai search <name> 搜索舞萌店铺\n"
@@ -1297,6 +1332,554 @@ async def handle_qr_code_import(
 
     await _send_message(user_id, "未绑定任何查分器，本次仅导入本地游玩次数")
     await handle_import_play_count(event, db_session, qr_code_match)
+
+
+_QUEUE_HELP_TEXT = (
+    "排卡帮助:\n"
+    ".排卡 列表 查看本群排卡店铺\n"
+    ".排卡 添加 <店铺名> 添加店铺（默认营业时间 10:00-23:00）\n"
+    ".排卡 改名 <店铺名> <新名称> 修改店铺名称\n"
+    ".排卡 删除 <店铺名> 删除店铺及其报卡记录\n"
+    ".排卡 使用 <店铺名> 设为默认店铺\n"
+    ".排卡 别名 <店铺名> <别名> 添加店铺别名\n"
+    ".排卡 营业时间 <店铺名> <开始> <结束> 设置营业时间，如 10:00 23:00\n"
+    ".排卡 机台 <店铺名> <类型> <数量> 设置机台类型与数量，数量为 0 时移除\n"
+    ".排卡 信息 <店铺名> 查看店铺配置与当前排卡\n"
+    ".排卡 报卡 <店铺名> <数量> 上报排卡数量，也可直接发送 <店铺别名><数量>卡\n"
+    ".排卡 查卡 [店铺名] 查询排卡，也可直接发送 几卡 或 <店铺别名>几卡\n"
+    ".排卡 预测 [店铺名] 查看基于历史报卡的排卡趋势预测\n"
+    "快捷报卡示例：舞萌3卡、舞萌+1卡、舞萌-1卡；快捷查卡示例：几卡、舞萌几卡"
+)
+
+_QUEUE_FORECAST_DISCLAIMER = "⚠️ 预测仅供参考；店铺活动、机台更新等特殊情况可能导致偏差，实际以现场为准。"
+
+
+def _get_queue_group_scope(bot: Bot, event: Event) -> Optional[str]:
+    """获取排卡数据所属群聊作用域，非群聊返回 None。"""
+    session = extract_session(bot, event)
+    if session.level not in (SessionLevel.LEVEL2, SessionLevel.LEVEL3):
+        return None
+    return session.get_id(SessionIdType.GROUP)
+
+
+def _format_queue_report_time(timestamp: int, now: datetime) -> str:
+    """将报卡时间格式化为本地绝对时间和相对时间。"""
+    report_time = datetime.fromtimestamp(timestamp, now.tzinfo)
+    elapsed = max(0, int(now.timestamp()) - timestamp)
+    if elapsed < 60:
+        relative = "刚刚"
+    elif elapsed < 3600:
+        relative = f"{elapsed // 60} 分钟前"
+    elif elapsed < 86400:
+        relative = f"{elapsed // 3600} 小时前"
+    else:
+        relative = f"{elapsed // 86400} 天前"
+    return f"{report_time:%m-%d %H:%M}（{relative}）"
+
+
+def _format_queue_machines(store: QueueStore) -> str:
+    """格式化店铺机台配置。"""
+    machines = parse_machines(store.machines)
+    if not machines:
+        return "未设置"
+    total = sum(machine.count for machine in machines)
+    return "、".join(f"{machine.type}×{machine.count}" for machine in machines) + f"（共 {total} 台）"
+
+
+def _predict_queue_for_store(store: QueueStore, reports: list[QueueReportPoint], now: datetime) -> QueuePrediction:
+    """根据店铺配置与历史报卡构建排卡预测。"""
+    machine_count = sum(machine.count for machine in parse_machines(store.machines))
+    return build_queue_prediction(
+        reports,
+        open_time=store.open_time,
+        close_time=store.close_time,
+        machine_count=machine_count,
+        now=now,
+    )
+
+
+async def _get_queue_report_points(
+    db_session: async_scoped_session, store: QueueStore, now: datetime
+) -> list[QueueReportPoint]:
+    """获取预测所需的近期限报卡样本。"""
+    since_timestamp = int(now.timestamp()) - QUEUE_HISTORY_WINDOW_DAYS * 24 * 60 * 60
+    reports = await QueueReportORM.get_reports(db_session, store.id, since_timestamp=since_timestamp)
+    return [QueueReportPoint(timestamp=report.timestamp, count=report.count) for report in reports]
+
+
+async def _build_queue_query_message(db_session: async_scoped_session, store: QueueStore, now: datetime) -> str:
+    """构造关键词查卡回复。"""
+    latest = await QueueReportORM.get_latest_report(db_session, store.id)
+    if latest is None:
+        return (
+            f"「{store.name}」暂无报卡记录。\n"
+            "可以直接发送 `<店铺别名><数量>卡` 报卡，例如：舞萌3卡；"
+            "也可以使用 `.排卡 报卡 <店铺名> <数量>`。"
+        )
+
+    reports = await _get_queue_report_points(db_session, store, now)
+    prediction = _predict_queue_for_store(store, reports, now)
+    is_open = is_queue_open(now, store.open_time, store.close_time)
+    lines = [
+        f"「{store.name}」排卡情况",
+        f"最近报卡：{latest.count} 卡（{_format_queue_report_time(latest.timestamp, now)}，来自 {latest.reporter_id}）",
+    ]
+    if not is_open:
+        lines.append(f"当前不在营业时间（{store.open_time} - {store.close_time}）")
+    elif prediction.current_count is not None:
+        lines.append(f"当前估算：约 {prediction.current_count} 卡")
+    open_forecast = [
+        point
+        for point in prediction.forecast
+        if is_queue_open(
+            datetime.fromtimestamp(point.timestamp, now.tzinfo),
+            store.open_time,
+            store.close_time,
+        )
+    ]
+    if is_open and open_forecast:
+        next_point = open_forecast[0]
+        next_time = datetime.fromtimestamp(next_point.timestamp, now.tzinfo)
+        lines.append(f"趋势预测：{next_time:%H:%M} 约 {next_point.count} 卡")
+    if is_open and prediction.best_timestamp is not None:
+        best_time = datetime.fromtimestamp(prediction.best_timestamp, now.tzinfo)
+        lines.append(f"较低峰时段：{best_time:%H:%M} 前后")
+    lines.append(
+        f"样本 {prediction.sample_count} 条，置信度 {prediction.confidence}%；" f"完整趋势：.排卡 预测 {store.name}"
+    )
+    return "\n".join(lines)
+
+
+async def _build_queue_info_message(db_session: async_scoped_session, store: QueueStore, now: datetime) -> str:
+    """构造店铺信息回复。"""
+    latest = await QueueReportORM.get_latest_report(db_session, store.id)
+    reports = await _get_queue_report_points(db_session, store, now)
+    prediction = _predict_queue_for_store(store, reports, now)
+    is_open = is_queue_open(now, store.open_time, store.close_time)
+    aliases = " / ".join(parse_aliases(store.aliases)) or "无"
+    lines = [
+        f"「{store.name}」店铺信息",
+        f"默认店铺：{'是' if store.is_default else '否'}",
+        f"别名：{aliases}",
+        f"营业时间：{store.open_time} - {store.close_time}",
+        f"机台：{_format_queue_machines(store)}",
+    ]
+    if latest is None:
+        lines.append("最近报卡：暂无")
+    else:
+        lines.append(
+            f"最近报卡：{latest.count} 卡（{_format_queue_report_time(latest.timestamp, now)}，来自 {latest.reporter_id}）"
+        )
+        if is_open and prediction.current_count is not None:
+            lines.append(f"当前估算：约 {prediction.current_count} 卡")
+        if not is_open:
+            lines.append(f"当前不在营业时间（{store.open_time} - {store.close_time}）")
+    lines.append(f"历史样本：{prediction.sample_count} 条，预测置信度：{prediction.confidence}%")
+    return "\n".join(lines)
+
+
+def _build_queue_predict_message(store: QueueStore, reports: list[QueueReportPoint], now: datetime) -> str:
+    """构造完整排卡趋势预测回复。"""
+    prediction = _predict_queue_for_store(store, reports, now)
+    is_open = is_queue_open(now, store.open_time, store.close_time)
+    open_forecast = [
+        point
+        for point in prediction.forecast
+        if is_queue_open(
+            datetime.fromtimestamp(point.timestamp, now.tzinfo),
+            store.open_time,
+            store.close_time,
+        )
+    ]
+    lines = [f"「{store.name}」排卡趋势预测（置信度 {prediction.confidence}%，样本 {prediction.sample_count} 条）"]
+    if is_open and prediction.current_count is not None:
+        lines.append(f"当前估算：约 {prediction.current_count} 卡")
+    if not is_open:
+        lines.append(f"当前不在营业时间（{store.open_time} - {store.close_time}）")
+
+    if open_forecast:
+        lines.append("未来时段预测：")
+        for point in open_forecast:
+            point_time = datetime.fromtimestamp(point.timestamp, now.tzinfo)
+            day_type = "周末" if point_time.weekday() >= 5 else "周中"
+            mark = " ★" if point.timestamp == prediction.best_timestamp else ""
+            lines.append(f"· {point_time:%m-%d %H:%M}（{day_type}） 约 {point.count} 卡{mark}")
+        if prediction.best_timestamp is not None:
+            best_point = next(
+                (point for point in open_forecast if point.timestamp == prediction.best_timestamp),
+                None,
+            )
+            if best_point is not None:
+                best_time = datetime.fromtimestamp(best_point.timestamp, now.tzinfo)
+                lines.append(f"建议在 {best_time:%H:%M} 前后出勤（预计约 {best_point.count} 卡）")
+    else:
+        lines.append("预测时段内没有营业时间或数据不足，暂时无法生成趋势预测。")
+
+    lines.append(_QUEUE_FORECAST_DISCLAIMER)
+    return "\n".join(lines)
+
+
+async def _apply_queue_report(
+    db_session: async_scoped_session,
+    store: QueueStore,
+    operation: Literal["set", "add", "subtract"],
+    value: int,
+    reporter_id: str,
+    now: datetime,
+) -> tuple[int, int]:
+    """按操作写入报卡记录，返回更新后的卡数与变化量。"""
+    latest = await QueueReportORM.get_latest_report(db_session, store.id)
+    previous_count = latest.count if latest else 0
+    if operation == "set":
+        new_count = value
+    elif operation == "add":
+        new_count = max(0, previous_count + value)
+    else:
+        new_count = max(0, previous_count - value)
+
+    diff = new_count - previous_count
+    await QueueReportORM.add_report(
+        db_session,
+        store,
+        new_count,
+        reporter_id,
+        int(now.timestamp()),
+    )
+    return new_count, diff
+
+
+async def _send_queue_store_not_found(user_id: str, reference: str) -> None:
+    """回复未找到指定店铺的提示。"""
+    await _send_message(user_id, f"本群没有名为「{reference}」的排卡店铺，请使用 `.排卡 列表` 查看", finish=True)
+
+
+async def _resolve_queue_store_or_reply(
+    db_session: async_scoped_session,
+    group_scope: str,
+    reference: Optional[str],
+    user_id: str,
+) -> Optional[QueueStore]:
+    """解析店铺；无法解析时回复提示并返回 None。"""
+    store = await QueueStoreORM.resolve_store(db_session, group_scope, reference)
+    if store is not None:
+        return store
+
+    stores = await QueueStoreORM.get_stores_by_scope(db_session, group_scope)
+    if not stores:
+        message = "本群还没有排卡店铺，请使用 `.排卡 添加 <店铺名>` 添加"
+    elif reference is None:
+        message = "本群有多个排卡店铺，请指定店铺名，或先使用 `.排卡 使用 <店铺名>` 设置默认店铺"
+    else:
+        message = f"本群没有名为「{reference}」的排卡店铺，请使用 `.排卡 列表` 查看"
+    await _send_message(user_id, message, finish=True)
+    return None
+
+
+@alconna_queue.handle()
+@catch_exception("排卡操作失败")
+async def handle_queue_command(
+    event: Event,
+    bot: Bot,
+    db_session: async_scoped_session,
+    args: Match[UniMessage] = AlconnaMatch("args"),
+):
+    user_id = event.get_user_id()
+    group_scope = _get_queue_group_scope(bot, event)
+    if group_scope is None:
+        await _send_message(user_id, "排卡功能仅支持在群聊中使用", finish=True)
+        return
+
+    raw_args = args.result.extract_plain_text().strip() if args.available else ""
+    tokens = [token for token in raw_args.split() if token]
+    if not tokens:
+        await _send_message(user_id, _QUEUE_HELP_TEXT, finish=True)
+        return
+
+    action = tokens[0].casefold()
+    rest = tokens[1:]
+    now = datetime.now().astimezone()
+    reference: Optional[str]
+    store: Optional[QueueStore]
+
+    if action in {"help", "帮助", "?"}:
+        await _send_message(user_id, _QUEUE_HELP_TEXT, finish=True)
+        return
+
+    if action in {"list", "列表", "ls"}:
+        stores = await QueueStoreORM.get_stores_by_scope(db_session, group_scope)
+        if not stores:
+            await _send_message(
+                user_id,
+                "本群还没有排卡店铺，请使用 `.排卡 添加 <店铺名>` 添加",
+                finish=True,
+            )
+            return
+        lines = [f"本群排卡店铺（共 {len(stores)} 家）:"]
+        latest_reports = await QueueReportORM.get_latest_reports(db_session, [store_item.id for store_item in stores])
+        for store_item in stores:
+            latest = latest_reports.get(store_item.id)
+            aliases = parse_aliases(store_item.aliases)
+            alias_text = f"（{'/'.join(aliases)}）" if aliases else ""
+            machine_total = sum(machine.count for machine in parse_machines(store_item.machines))
+            if latest is None:
+                latest_text = "暂无报卡"
+            else:
+                latest_text = f"{latest.count} 卡（{_format_queue_report_time(latest.timestamp, now)}）"
+            marker = "★" if store_item.is_default else "·"
+            lines.append(
+                f"{marker} {store_item.name}{alias_text}｜营业 {store_item.open_time}-{store_item.close_time}"
+                f"｜机台 {machine_total} 台｜{latest_text}"
+            )
+        await _send_message(user_id, "\n".join(lines), finish=True)
+        return
+
+    if action in {"add", "添加", "新增"}:
+        name = " ".join(rest).strip()
+        if not name:
+            await _send_message(user_id, "用法：.排卡 添加 <店铺名>", finish=True)
+            return
+        try:
+            store = await QueueStoreORM.create_store(db_session, group_scope, name)
+        except ValueError as exc:
+            await _send_message(user_id, str(exc), finish=True)
+            return
+        default_note = "，并设为默认店铺" if store.is_default else ""
+        await _send_message(
+            user_id,
+            f"已添加排卡店铺「{store.name}」{default_note}。\n"
+            f"可继续使用 `.排卡 别名 {store.name} <别名>`、`.排卡 营业时间 {store.name} 10:00 23:00`、"
+            f"`.排卡 机台 {store.name} 舞萌DX 4` 进行配置。",
+            finish=True,
+        )
+        return
+
+    if action in {"remove", "delete", "del", "删除"}:
+        reference = " ".join(rest).strip()
+        if not reference:
+            await _send_message(user_id, "用法：.排卡 删除 <店铺名>", finish=True)
+            return
+        store = await QueueStoreORM.get_store_by_reference(db_session, group_scope, reference)
+        if store is None:
+            await _send_queue_store_not_found(user_id, reference)
+            return
+        store_name = store.name
+        await QueueStoreORM.delete_store(db_session, store)
+        await _send_message(user_id, f"已删除排卡店铺「{store_name}」及其报卡记录", finish=True)
+        return
+
+    if action in {"rename", "改名", "重命名"}:
+        if len(rest) < 2:
+            await _send_message(user_id, "用法：.排卡 改名 <店铺名> <新名称>", finish=True)
+            return
+        reference = rest[0]
+        new_name = " ".join(rest[1:])
+        store = await QueueStoreORM.get_store_by_reference(db_session, group_scope, reference)
+        if store is None:
+            await _send_queue_store_not_found(user_id, reference)
+            return
+        old_name = store.name
+        try:
+            await QueueStoreORM.rename_store(db_session, store, new_name)
+        except ValueError as exc:
+            await _send_message(user_id, str(exc), finish=True)
+            return
+        await _send_message(user_id, f"已将排卡店铺「{old_name}」改名为「{new_name.strip()}」", finish=True)
+        return
+
+    if action in {"use", "使用", "默认"}:
+        reference = " ".join(rest).strip()
+        if not reference:
+            await _send_message(user_id, "用法：.排卡 使用 <店铺名>", finish=True)
+            return
+        store = await QueueStoreORM.get_store_by_reference(db_session, group_scope, reference)
+        if store is None:
+            await _send_queue_store_not_found(user_id, reference)
+            return
+        store_name = store.name
+        await QueueStoreORM.set_default_store(db_session, store)
+        await _send_message(user_id, f"已将「{store_name}」设为默认排卡店铺", finish=True)
+        return
+
+    if action in {"alias", "别名"}:
+        if len(rest) < 2:
+            await _send_message(user_id, "用法：.排卡 别名 <店铺名> <别名>", finish=True)
+            return
+        reference = rest[0]
+        alias = " ".join(rest[1:])
+        store = await QueueStoreORM.get_store_by_reference(db_session, group_scope, reference)
+        if store is None:
+            await _send_queue_store_not_found(user_id, reference)
+            return
+        store_name = store.name
+        try:
+            await QueueStoreORM.add_alias(db_session, store, alias)
+        except ValueError as exc:
+            await _send_message(user_id, str(exc), finish=True)
+            return
+        await _send_message(user_id, f"已为「{store_name}」添加别名「{alias.strip()}」", finish=True)
+        return
+
+    if action in {"hours", "营业时间", "时间"}:
+        if len(rest) < 3:
+            await _send_message(user_id, "用法：.排卡 营业时间 <店铺名> <开始> <结束>", finish=True)
+            return
+        reference = " ".join(rest[:-2]).strip()
+        open_time = rest[-2]
+        close_time = rest[-1]
+        if parse_clock_minutes(open_time) is None or parse_clock_minutes(close_time) is None:
+            await _send_message(user_id, "营业时间格式应为 HH:MM，例如 10:00 23:00", finish=True)
+            return
+        store = await QueueStoreORM.get_store_by_reference(db_session, group_scope, reference)
+        if store is None:
+            await _send_queue_store_not_found(user_id, reference)
+            return
+        store_name = store.name
+        await QueueStoreORM.set_business_hours(db_session, store, open_time, close_time)
+        await _send_message(user_id, f"已将「{store_name}」营业时间设置为 {open_time} - {close_time}", finish=True)
+        return
+
+    if action in {"machine", "machines", "机台"}:
+        if len(rest) < 3:
+            await _send_message(user_id, "用法：.排卡 机台 <店铺名> <类型> <数量>", finish=True)
+            return
+        reference = " ".join(rest[:-2]).strip()
+        machine_type = rest[-2]
+        try:
+            count = int(rest[-1])
+        except ValueError:
+            await _send_message(user_id, "机台数量必须是非负整数", finish=True)
+            return
+        if count < 0:
+            await _send_message(user_id, "机台数量必须是非负整数", finish=True)
+            return
+        store = await QueueStoreORM.get_store_by_reference(db_session, group_scope, reference)
+        if store is None:
+            await _send_queue_store_not_found(user_id, reference)
+            return
+        store_name = store.name
+        updated = await QueueStoreORM.set_machine_count(db_session, store, machine_type, count)
+        updated_text = "、".join(f"{machine.type}×{machine.count}" for machine in updated) if updated else "未设置"
+        await _send_message(user_id, f"已更新「{store_name}」机台配置：{updated_text}", finish=True)
+        return
+
+    if action in {"info", "信息", "详情"}:
+        reference = " ".join(rest).strip()
+        if not reference:
+            await _send_message(user_id, "用法：.排卡 信息 <店铺名>", finish=True)
+            return
+        store = await QueueStoreORM.get_store_by_reference(db_session, group_scope, reference)
+        if store is None:
+            await _send_queue_store_not_found(user_id, reference)
+            return
+        await _send_message(user_id, await _build_queue_info_message(db_session, store, now), finish=True)
+        return
+
+    if action in {"report", "报卡"}:
+        if not rest:
+            await _send_message(user_id, "用法：.排卡 报卡 <店铺名> <数量>", finish=True)
+            return
+        try:
+            count = int(rest[-1])
+        except ValueError:
+            await _send_message(user_id, "报卡数量必须是非负整数", finish=True)
+            return
+        if count < 0:
+            await _send_message(user_id, "报卡数量必须是非负整数", finish=True)
+            return
+        reference = " ".join(rest[:-1]).strip() or None
+        store = await QueueStoreORM.resolve_store(db_session, group_scope, reference)
+        if store is None:
+            stores = await QueueStoreORM.get_stores_by_scope(db_session, group_scope)
+            if reference is None:
+                if not stores:
+                    message = "本群还没有排卡店铺，请使用 `.排卡 添加 <店铺名>` 添加"
+                else:
+                    message = "本群有多个排卡店铺，请指定店铺名，或先使用 `.排卡 使用 <店铺名>` 设置默认店铺"
+            else:
+                message = f"本群没有名为「{reference}」的排卡店铺，请使用 `.排卡 列表` 查看"
+            await _send_message(user_id, message, finish=True)
+            return
+        store_name = store.name
+        new_count, diff = await _apply_queue_report(db_session, store, "set", count, user_id, now)
+        logger.info(f"[{user_id}] 排卡报卡: {store_name} {new_count} 卡（{diff:+d}）")
+        await _send_message(
+            user_id, f"已更新「{store_name}」排卡：{new_count} 卡（{diff:+d}，来自 {user_id}）", finish=True
+        )
+        return
+
+    if action in {"query", "查卡", "几卡"}:
+        reference = " ".join(rest).strip() or None
+        store = await _resolve_queue_store_or_reply(db_session, group_scope, reference, user_id)
+        if store is None:
+            return
+        await _send_message(user_id, await _build_queue_query_message(db_session, store, now), finish=True)
+        return
+
+    if action in {"predict", "预测", "趋势"}:
+        reference = " ".join(rest).strip() or None
+        store = await _resolve_queue_store_or_reply(db_session, group_scope, reference, user_id)
+        if store is None:
+            return
+        reports = await _get_queue_report_points(db_session, store, now)
+        await _send_message(user_id, _build_queue_predict_message(store, reports, now), finish=True)
+        return
+
+    await _send_message(user_id, f"未知排卡操作「{tokens[0]}」。\n{_QUEUE_HELP_TEXT}", finish=True)
+
+
+queue_keyword_trigger = on_message(priority=10, block=False)
+
+
+@queue_keyword_trigger.handle()
+async def handle_queue_keyword(
+    event: Event,
+    bot: Bot,
+    db_session: async_scoped_session,
+):
+    request = parse_queue_keyword(event.get_plaintext())
+    if request is None:
+        return
+
+    user_id = event.get_user_id()
+    group_scope = _get_queue_group_scope(bot, event)
+    if group_scope is None:
+        await _send_message(user_id, "排卡功能仅支持在群聊中使用", finish=True)
+        return
+
+    now = datetime.now().astimezone()
+    if isinstance(request, QueueQueryRequest):
+        store = await QueueStoreORM.resolve_store(db_session, group_scope, request.reference)
+        if store is None:
+            if request.reference is None:
+                stores = await QueueStoreORM.get_stores_by_scope(db_session, group_scope)
+                if not stores:
+                    await _send_message(
+                        user_id,
+                        "本群还没有排卡店铺，请使用 `.排卡 添加 <店铺名>` 添加",
+                        finish=True,
+                    )
+                else:
+                    await _send_message(
+                        user_id,
+                        "本群有多个排卡店铺，请发送 `<店铺别名>几卡`，" "或先使用 `.排卡 使用 <店铺名>` 设置默认店铺",
+                        finish=True,
+                    )
+            return
+        await _send_message(user_id, await _build_queue_query_message(db_session, store, now), finish=True)
+        return
+
+    if not isinstance(request, QueueReportRequest):
+        return
+    store = await QueueStoreORM.resolve_store(db_session, group_scope, request.reference)
+    if store is None:
+        return
+
+    store_name = store.name
+    new_count, diff = await _apply_queue_report(db_session, store, request.operation, request.count, user_id, now)
+    logger.info(f"[{user_id}] 排卡报卡: {store_name} {new_count} 卡（{diff:+d}）")
+    await _send_message(
+        user_id, f"已更新「{store_name}」排卡：{new_count} 卡（{diff:+d}，来自 {user_id}）", finish=True
+    )
 
 
 @alconna_ticket.handle()

@@ -5,6 +5,8 @@ from .crud import (
     MaiPlayCountORM,
     MaiSongAliasORM,
     MaiSongORM,
+    QueueReportORM,
+    QueueStoreORM,
     UserBindInfoORM,
 )
 from .orm_models import (
@@ -12,6 +14,8 @@ from .orm_models import (
     LocationSubscription,
     MaiPlayCount,
     MaiSongAlias,
+    QueueReport,
+    QueueStore,
     UserBindInfo,
 )
 
@@ -28,4 +32,8 @@ __all__ = [
     "ChuSongAlias",
     "LocationSubscriptionORM",
     "LocationSubscription",
+    "QueueStoreORM",
+    "QueueStore",
+    "QueueReportORM",
+    "QueueReport",
 ]
