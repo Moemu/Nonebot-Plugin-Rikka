@@ -13,7 +13,7 @@ from aiohttp.client_exceptions import ClientResponseError
 from arclet.alconna import Alconna, AllParam, Args
 from maimai_py import InvalidPlateError, LevelIndex, LXNSProvider
 from maimai_py import SongType as MaimaiPySongType
-from nonebot import get_driver, logger
+from nonebot import get_driver, logger, on_message
 from nonebot.adapters import Bot, Event
 from nonebot.exception import FinishedException
 from nonebot.matcher import current_bot, current_event
@@ -79,6 +79,7 @@ from .functions.process import (
     ProcessDataError,
     get_level_process_data,
 )
+from .functions.qr_code import extract_qr_code
 from .functions.recommend_songs import get_player_raise_score_songs
 from .functions.song_tags import SONG_TAGS_DATA_AVAILABLE, get_songs_tags
 from .models.chu_song import ChuSong
@@ -1252,6 +1253,50 @@ async def handle_import_all(
     imported = await MaiPlayCountORM.upsert_user_play_counts(db_session, user_id, records)
 
     await _send_message(user_id, f"查分器更新成功！共更新了 {imported} 条记录", finish=True)
+
+
+qr_import_trigger = on_message(priority=10, block=False)
+
+
+@qr_import_trigger.handle()
+async def handle_qr_code_import(
+    event: Event,
+    bot: Bot,
+    db_session: async_scoped_session,
+):
+    if not config.enable_arcade_provider:
+        return
+
+    try:
+        message = UniMessage.of(event.get_message(), bot=bot)
+    except Exception as exc:
+        logger.debug(f"解析消息中的图片失败: {exc}")
+        return
+
+    qr_code = await extract_qr_code(event, bot, message)
+    if not qr_code:
+        return
+
+    user_id = event.get_user_id()
+    bind_info = await UserBindInfoORM.get_user_bind_info(db_session, user_id)
+    lxns_binded = bool(bind_info and bind_info.lxns_api_key)
+    divingfish_binded = bool(bind_info and bind_info.diving_fish_oauth)
+    qr_code_match = Match(qr_code, True)
+
+    logger.info(f"[{user_id}] 从图片中识别到二维码，自动执行导入")
+
+    if lxns_binded and divingfish_binded:
+        await handle_import_all(event, db_session, qr_code_match, get_divingfish_provider())
+        return
+    if lxns_binded:
+        await handle_import_lxns(event, db_session, qr_code_match)
+        return
+    if divingfish_binded:
+        await handle_import_divingfish(event, db_session, qr_code_match, get_divingfish_provider())
+        return
+
+    await _send_message(user_id, "未绑定任何查分器，本次仅导入本地游玩次数")
+    await handle_import_play_count(event, db_session, qr_code_match)
 
 
 @alconna_ticket.handle()
