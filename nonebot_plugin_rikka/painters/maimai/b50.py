@@ -40,7 +40,7 @@ class DrawBest(ScoreBaseImage):
             570,
             172,
             17,
-            f"B35: {sd_rating} + B15: {dx_rating_sum} = {player_info.rating}",
+            f"B35: {sd_rating:.0f} + B15: {dx_rating_sum:.0f} = {player_info.rating}",
             (0, 0, 0, 255),
             "mm",
             3,
