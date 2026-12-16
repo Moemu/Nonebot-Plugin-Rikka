@@ -11,8 +11,6 @@ from typing import Literal, Optional
 
 from aiohttp.client_exceptions import ClientResponseError
 from arclet.alconna import Alconna, AllParam, Args
-from maimai_py import InvalidPlateError, LevelIndex, LXNSProvider
-from maimai_py import SongType as MaimaiPySongType
 from nonebot import get_driver, logger, on_message
 from nonebot.adapters import Bot, Event
 from nonebot.exception import FinishedException
@@ -78,6 +76,7 @@ from .functions.lxns import (
 )
 from .functions.maistatus import capture_maimai_status_png
 from .functions.n50 import get_players_n50
+from .functions.plate import InvalidPlateError, get_plate_process_data
 from .functions.process import (
     ProcessDataError,
     get_level_process_data,
@@ -116,13 +115,18 @@ from .score.maimai import (
     DivingFishParams,
     DivingFishScoreProvider,
     LXNSScoreProvider,
-    MaimaiPyScoreProvider,
+    PlayerNotBoundError,
+    SongType,
+    attach_play_counts,
+    auto_get_score_provider,
+    compute_ap50_from_scores,
+    compute_pc50_from_scores,
+    ensure_songs_cache,
+    filter_scores,
     get_divingfish_provider,
     get_lxns_provider,
-    get_maimaipy_provider,
 )
 from .score.maimai.providers.lxns import LXNSRatingTrend
-from .score.maimai.providers.maimai import MaimaiPyParams, maimai_client
 from .updater.songs import (
     update_chu_song_database,
     update_local_chart_file,
@@ -283,6 +287,9 @@ def catch_exception(reply_prefix: str = "发生了未知错误", reply_error: bo
                 return await func(*args, **kwargs)
             except FinishedException:
                 raise
+            except PlayerNotBoundError as exc:
+                logger.warning(f"用户未绑定查分器: {exc}")
+                await _send_message(current_event.get().get_user_id(), str(exc), finish=True)
             except TimeoutError:
                 logger.error(format_exc())
                 reply_message = f"{reply_prefix}: 上游服务请求超时，或许等一下再试试？" if reply_error else reply_prefix
@@ -997,8 +1004,8 @@ async def handle_bind_lxns(
         player_info = await mai_score_provider.fetch_player_info_by_user_token(lxns_token)
         await UserBindInfoORM.set_user_mai_friend_code(db_session, user_id, player_info.friend_code)  # type: ignore
         await UserBindInfoORM.set_lxns_api_key(db_session, user_id, lxns_token)
-    except ClientResponseError as e:
-        logger.warning(f"玩家提供的 API 可能有误: {e.message}")
+    except (ClientResponseError, PermissionError, LookupError) as e:
+        logger.warning(f"玩家提供的 API 可能有误: {e}")
 
     # 同时尝试获取中二节奏好友码
     try:
@@ -1211,6 +1218,7 @@ async def handle_import_lxns(
     logger.debug("尝试上传至落雪服务器...")
     upload_scores = convert_to_lxns_maimai_format(updated_scores)
     await upload_to_lxns_maimai(user_token, upload_scores)
+    get_lxns_provider().invalidate_scores_cache(user_token)
 
     # 同时更新本地游玩次数数据库
     records: list[tuple[int, int, int]] = []
@@ -1272,6 +1280,7 @@ async def handle_import_all(
     logger.debug(f"更新的成绩数量: {len(all_scores) - len(updated_scores)}")
     lxns_scores = convert_to_lxns_maimai_format(updated_scores)
     await upload_to_lxns_maimai(lxns_user_token, lxns_scores)
+    get_lxns_provider().invalidate_scores_cache(lxns_user_token)
 
     # 同时更新本地游玩次数数据库
     records: list[tuple[int, int, int]] = []
@@ -2132,22 +2141,21 @@ async def handle_mai_chart(
 async def handle_mai_b50(
     event: Event,
     db_session: async_scoped_session,
-    score_provider: MaimaiPyScoreProvider = Depends(get_maimaipy_provider),
 ):
     user_id = event.get_user_id()
-    provider = await MaimaiPyScoreProvider.auto_get_score_provider(db_session, user_id)
+    provider = await auto_get_score_provider(user_id, db_session)
+    await ensure_songs_cache(db_session)
 
-    logger.info(f"[{user_id}] 获取玩家 Best50, 查分器类型: {type(provider)}")
+    logger.info(f"[{user_id}] 获取玩家 Best50, 查分器名称: {provider.provider}")
     logger.debug(f"[{user_id}] 1/4 获得用户鉴权凭证...")
-
-    identifier = await MaimaiPyScoreProvider.auto_get_player_identifier(db_session, user_id, provider)
-    params = score_provider.ParamsType(provider, identifier)
+    params = await provider.resolve_params(db_session, user_id)
 
     logger.debug(f"[{user_id}] 2/4 发起 API 请求玩家信息...")
-    player_info = await score_provider.fetch_player_info(params)
+    player_info = await provider.fetch_player_info(params)
 
     logger.debug(f"[{user_id}] 3/4 发起 API 请求玩家 Best50...")
-    player_b50 = await score_provider.fetch_player_b50(params)
+    player_b50 = await provider.fetch_player_b50(params)
+    player_b50 = await attach_play_counts(player_b50, db_session, user_id)
 
     logger.debug(f"[{user_id}] 4/4 渲染玩家数据...")
     pic = await renderer.render_mai_player_best50(player_b50, player_info)
@@ -2161,35 +2169,22 @@ async def handle_mai_b50(
 async def handle_mai_ap50(
     event: Event,
     db_session: async_scoped_session,
-    score_provider: MaimaiPyScoreProvider = Depends(get_maimaipy_provider),
 ):
     user_id = event.get_user_id()
-    provider = await MaimaiPyScoreProvider.auto_get_score_provider(db_session, user_id)
+    provider = await auto_get_score_provider(user_id, db_session)
+    songs_map = await ensure_songs_cache(db_session)
 
-    logger.info(f"[{user_id}] 获取玩家 AP50, 查分器类型: {type(score_provider)}")
+    logger.info(f"[{user_id}] 获取玩家 AP50, 查分器名称: {provider.provider}")
     logger.debug(f"[{user_id}] 1/4 获得用户鉴权凭证...")
-
-    identifier = await MaimaiPyScoreProvider.auto_get_player_identifier(db_session, user_id, provider)
-    params = score_provider.ParamsType(provider, identifier)
+    params = await provider.resolve_params(db_session, user_id, require_full_scores=True)
 
     logger.debug(f"[{user_id}] 2/4 发起 API 请求玩家信息...")
-    player_info = await score_provider.fetch_player_info(params)
+    player_info = await provider.fetch_player_info(params)
 
     logger.debug(f"[{user_id}] 3/4 发起 API 请求玩家 AP 50...")
-    if isinstance(provider, LXNSProvider):
-        user_bind_info = await UserBindInfoORM.get_user_bind_info(db_session, user_id)
-        if user_bind_info is None or user_bind_info.lxns_api_key is None:
-            await _send_message(
-                event.get_user_id(),
-                "你还没有绑定任何查分器喵，请先用 /bind 绑定一个查分器谢谢喵",
-                finish=True,
-            )
-            return  # Avoid TypeError.
-
-        identifier.credentials = user_bind_info.lxns_api_key
-        params = score_provider.ParamsType(provider, identifier)
-
-    player_ap50 = await score_provider.fetch_player_ap50(params)
+    player_scores = await provider.fetch_player_scores(params)
+    player_ap50 = compute_ap50_from_scores(player_scores, songs_map)
+    player_ap50 = await attach_play_counts(player_ap50, db_session, user_id)
 
     logger.debug(f"[{user_id}] 4/4 渲染玩家数据...")
     pic = await renderer.render_mai_player_best50(player_ap50, player_info)
@@ -2217,8 +2212,8 @@ async def handle_mai_r50(
         try:
             player_info = await score_provider.fetch_player_info_by_qq(user_id)
             new_player_friend_code = player_info.friend_code
-        except ClientResponseError as e:
-            logger.warning(f"[{user_id}] 无法通过 QQ 号请求玩家数据: {e.code}: {e.message}")
+        except (ClientResponseError, PermissionError, LookupError) as e:
+            logger.warning(f"[{user_id}] 无法通过 QQ 号请求玩家数据: {e}")
 
             await _send_message(
                 user_id, "查询 Recent 50 的操作需要绑定落雪查分器喵，还请使用 /bind 指令进行绑定喵呜", finish=True
@@ -2250,42 +2245,29 @@ async def handle_mai_r50(
 async def handle_pc50(
     event: Event,
     db_session: async_scoped_session,
-    score_provider: MaimaiPyScoreProvider = Depends(get_maimaipy_provider),
 ):
     user_id = event.get_user_id()
-    provider = await MaimaiPyScoreProvider.auto_get_score_provider(db_session, user_id)
 
     if not config.enable_arcade_provider:
         await _send_message(user_id, "管理员未启用pc数查询喵呜", finish=True)
 
-    logger.info(f"[{user_id}] 获取玩家 PC50, 查分器类型: {type(provider)}")
+    provider = await auto_get_score_provider(user_id, db_session)
+    songs_map = await ensure_songs_cache(db_session)
 
+    logger.info(f"[{user_id}] 获取玩家 PC50, 查分器名称: {provider.provider}")
     logger.debug(f"[{user_id}] 1/4 获得用户鉴权凭证...")
-
-    identifier = await MaimaiPyScoreProvider.auto_get_player_identifier(db_session, user_id, provider)
-    params = score_provider.ParamsType(provider, identifier)
+    params = await provider.resolve_params(db_session, user_id, require_full_scores=True)
 
     logger.debug(f"[{user_id}] 2/4 发起 API 请求玩家信息...")
-    player_info = await score_provider.fetch_player_info(params)
+    player_info = await provider.fetch_player_info(params)
 
     logger.debug(f"[{user_id}] 3/4 发起 API 请求玩家所有成绩...")
-    if isinstance(provider, LXNSProvider):
-        user_bind_info = await UserBindInfoORM.get_user_bind_info(db_session, user_id)
-        if user_bind_info is None or user_bind_info.lxns_api_key is None:
-            await _send_message(
-                event.get_user_id(),
-                "你还没有绑定任何查分器喵，请先用 /bind 绑定一个查分器谢谢喵",
-                finish=True,
-            )
-            return  # Avoid TypeError.
-
-        identifier.credentials = user_bind_info.lxns_api_key
-        params = score_provider.ParamsType(provider, identifier)
-
-    player_scores = await score_provider.fetch_player_pc50(params)
+    player_scores = await provider.fetch_player_scores(params)
+    player_scores = await attach_play_counts(player_scores, db_session, user_id)
+    player_pc50 = compute_pc50_from_scores(player_scores, songs_map)
 
     logger.debug(f"[{user_id}] 4/4 渲染玩家数据...")
-    pic = await renderer.render_mai_player_best50(player_scores, player_info)
+    pic = await renderer.render_mai_player_best50(player_pc50, player_info)
 
     await _send_message(user_id, "", images=[pic], finish=True)
 
@@ -2296,34 +2278,21 @@ async def handle_pc50(
 async def handle_n50(
     event: Event,
     db_session: async_scoped_session,
-    score_provider: MaimaiPyScoreProvider = Depends(get_maimaipy_provider),
 ):
     user_id = event.get_user_id()
-    provider = await MaimaiPyScoreProvider.auto_get_score_provider(db_session, user_id)
+    provider = await auto_get_score_provider(user_id, db_session)
+    await ensure_songs_cache(db_session)
 
-    logger.info(f"[{user_id}] 获取玩家 N50, 查分器类型: {type(provider)}")
+    logger.info(f"[{user_id}] 获取玩家 N50, 查分器名称: {provider.provider}")
     logger.debug(f"[{user_id}] 1/5 获得用户鉴权凭证...")
-
-    identifier = await MaimaiPyScoreProvider.auto_get_player_identifier(db_session, user_id, provider)
-    params = score_provider.ParamsType(provider, identifier)
+    params = await provider.resolve_params(db_session, user_id, require_full_scores=True)
 
     logger.debug(f"[{user_id}] 2/5 发起 API 请求玩家信息...")
-    player_info = await score_provider.fetch_player_info(params)
+    player_info = await provider.fetch_player_info(params)
 
     logger.debug(f"[{user_id}] 3/5 发起 API 请求玩家所有成绩")
-    if isinstance(provider, LXNSProvider):
-        user_bind_info = await UserBindInfoORM.get_user_bind_info(db_session, user_id)
-        if user_bind_info is None or user_bind_info.lxns_api_key is None:
-            await _send_message(
-                event.get_user_id(),
-                "你还没有绑定任何查分器喵，请先用 /bind 绑定一个查分器谢谢喵",
-                finish=True,
-            )
-            return  # Avoid TypeError.
-
-        identifier.credentials = user_bind_info.lxns_api_key
-        params = score_provider.ParamsType(provider, identifier)
-    player_scores = await score_provider.fetch_player_scoreslist(params)
+    player_scores = await provider.fetch_player_scores(params)
+    player_scores = await attach_play_counts(player_scores, db_session, user_id)
 
     logger.debug(f"[{user_id}] 4/5 计算 N50...")
     player_n50 = get_players_n50(player_scores)
@@ -2559,7 +2528,6 @@ async def handle_score(
     event: Event,
     db_session: async_scoped_session,
     name: Match[UniMessage] = AlconnaMatch("name"),
-    score_provider: MaimaiPyScoreProvider = Depends(get_maimaipy_provider),
 ):
     user_id = event.get_user_id()
 
@@ -2587,12 +2555,16 @@ async def handle_score(
     logger.debug(f"[{user_id}] 2/5 推断为 {'DX' if is_dx else '标准'} 铺面")
 
     logger.debug(f"[{user_id}] 3/5 获得用户鉴权凭证...")
-    provider = await MaimaiPyScoreProvider.auto_get_score_provider(db_session, user_id)
-    identifier = await MaimaiPyScoreProvider.auto_get_player_identifier(db_session, user_id, provider)
-    params = score_provider.ParamsType(provider, identifier)
+    provider = await auto_get_score_provider(user_id, db_session)
+    params = await provider.resolve_params(db_session, user_id)
 
     logger.debug(f"[{user_id}] 4/5 发起 API 请求玩家信息...")
-    scores = await score_provider.fetch_player_minfo(params, song.id, "dx" if is_dx else "standard")
+    scores = await provider.fetch_player_song_scores(
+        params,
+        song.id,
+        SongType.DX if is_dx else SongType.STANDARD,
+    )
+    scores = await attach_play_counts(scores, db_session, user_id)
 
     if not scores:
         await _send_message(user_id, f"未找到乐曲 '{song.title}' 的游玩记录喵~不如先去挑战一下吧~", finish=True)
@@ -2611,7 +2583,6 @@ async def handle_scorelist(
     event: Event,
     db_session: async_scoped_session,
     arg: Match[UniMessage] = AlconnaMatch("arg"),
-    score_provider: MaimaiPyScoreProvider = Depends(get_maimaipy_provider),
 ):
     user_id = event.get_user_id()
 
@@ -2675,18 +2646,24 @@ async def handle_scorelist(
         return
 
     logger.debug(f"[{user_id}] 1/4 获得用户鉴权凭证...")
-    provider = await MaimaiPyScoreProvider.auto_get_score_provider(db_session, user_id)
-    identifier = await MaimaiPyScoreProvider.auto_get_player_identifier(
-        db_session, user_id, provider, use_personal_api=True
-    )
-    params = score_provider.ParamsType(provider, identifier)
-    logger.debug(f"[{user_id}] 1/4 鉴权参数: {params}")
+    provider = await auto_get_score_provider(user_id, db_session)
+    songs_map = await ensure_songs_cache(db_session)
+    params = await provider.resolve_params(db_session, user_id, require_full_scores=True)
 
     logger.debug(f"[{user_id}] 2/4 发起 API 请求玩家信息...")
-    player_info = await score_provider.fetch_player_info(params)
+    player_info = await provider.fetch_player_info(params)
 
     logger.debug(f"[{user_id}] 3/4 发起 API 请求玩家全部成绩...")
-    scores = await score_provider.fetch_player_scoreslist(params, level, level_value, ach, diff)  # type: ignore
+    all_scores = await provider.fetch_player_scores(params)
+    scores = filter_scores(
+        all_scores,
+        songs_map,
+        level=level,
+        level_value=level_value,
+        ach=ach,
+        diff=diff,  # type: ignore
+    )
+    scores = await attach_play_counts(scores, db_session, user_id)
 
     if not scores:
         await _send_message(user_id, "呜呜，未找到符合条件的游玩记录喵", finish=True)
@@ -2744,7 +2721,6 @@ async def handle_unified_mai_main(event: Event):
 async def handle_plate_process(
     event: Event,
     db_session: async_scoped_session,
-    score_provider: MaimaiPyScoreProvider = Depends(get_maimaipy_provider),
 ):
     user_id = event.get_user_id()
 
@@ -2770,53 +2746,44 @@ async def handle_plate_process(
     logger.info(f"[{user_id}] 查询牌子进度: {plate_name} {'难' if use_difficult else ''}")
 
     logger.debug(f"[{user_id}] 1/2 获得用户鉴权凭证...")
-    provider = await MaimaiPyScoreProvider.auto_get_score_provider(db_session, user_id)
-    identifier = await MaimaiPyScoreProvider.auto_get_player_identifier(
-        db_session, user_id, provider, use_personal_api=True
-    )
+    provider = await auto_get_score_provider(user_id, db_session)
+    songs_map = await ensure_songs_cache(db_session)
+    params = await provider.resolve_params(db_session, user_id, require_full_scores=True)
 
     logger.debug(f"[{user_id}] 2/2 查询牌子进度...")
+    scores = await provider.fetch_player_scores(params)
     try:
-        plate = await maimai_client.plates(identifier, plate_name, provider)
-    except InvalidPlateError:
-        await _send_message(user_id, f"无效的牌子: {plate_name}", finish=True)
+        plate_data = get_plate_process_data(list(songs_map.values()), scores, plate_name)
+    except InvalidPlateError as exc:
+        await _send_message(user_id, str(exc), finish=True)
         return
-    except Exception as e:
-        await _send_message(user_id, f"查询牌子进度失败: {e}", finish=True)
-        return
-
-    remained = await plate.get_remained()
-    cleared_count = await plate.count_cleared()
-    total_count = await plate.count_all()
 
     diff_names = ["Basic", "Advanced", "Expert", "Master", "Re:MASTER"]
-    level_index_to_diff = {
-        LevelIndex.BASIC: 0,
-        LevelIndex.ADVANCED: 1,
-        LevelIndex.EXPERT: 2,
-        LevelIndex.MASTER: 3,
-        LevelIndex.ReMASTER: 4,
-    }
-
-    counts_by_diff = [0, 0, 0, 0, 0]
-    unfinished_items = []
-
-    for obj in remained:
-        for level_idx in obj.levels:
-            diff_idx = level_index_to_diff.get(level_idx, 0)
-            counts_by_diff[diff_idx] += 1
-            diff = obj.song.get_difficulty(plate._major_type, level_idx)
-            level_value = diff.level_value if diff else 0.0
-            song_type = "DX" if plate._major_type == MaimaiPySongType.DX else "SD"
-            unfinished_items.append((obj.song.title, diff_idx, level_value, song_type))
+    counts_by_diff = plate_data.counts_by_diff
+    unfinished_items = [
+        (
+            item.song_title,
+            item.difficulty,
+            item.level_value,
+            "DX" if item.song_type == SongType.DX else "SD",
+        )
+        for item in plate_data.remained
+    ]
 
     if use_difficult:
         unfinished_items = [item for item in unfinished_items if item[2] > 13.6]
 
     unfinished_items.sort(key=lambda x: x[2], reverse=True)
 
+    total_count = plate_data.total_count
+    cleared_count = plate_data.cleared_count
     total_left = len(unfinished_items) if use_difficult else (total_count - cleared_count)
-    percentage = f"{cleared_count / total_count * 100:.2f}%" if total_left > 0 else "已完成"
+    if total_count == 0:
+        percentage = "0.00%"
+    elif total_left > 0:
+        percentage = f"{cleared_count / total_count * 100:.2f}%"
+    else:
+        percentage = "已完成"
 
     text = (
         f"{plate_name}进度 - {percentage}\n"
@@ -2838,7 +2805,6 @@ async def handle_plate_process(
 async def handle_level_process(
     event: Event,
     db_session: async_scoped_session,
-    score_provider: MaimaiPyScoreProvider = Depends(get_maimaipy_provider),
 ):
     user_id = event.get_user_id()
 
@@ -2865,20 +2831,13 @@ async def handle_level_process(
     logger.info(f"[{user_id}] 查询等级进度: {raw_level} {raw_plan}")
 
     logger.debug(f"[{user_id}] 1/3 获得用户鉴权凭证...")
-    provider = await MaimaiPyScoreProvider.auto_get_score_provider(db_session, user_id)
-    identifier = await MaimaiPyScoreProvider.auto_get_player_identifier(
-        db_session, user_id, provider, use_personal_api=True
-    )
-
-    songs = list(MaiSongORM._cache.values())
-    if not songs:
-        await MaiSongORM.refresh_cache(db_session)
-        songs = list(MaiSongORM._cache.values())
+    provider = await auto_get_score_provider(user_id, db_session)
+    songs_map = await ensure_songs_cache(db_session)
+    params = await provider.resolve_params(db_session, user_id, require_full_scores=True)
+    songs = list(songs_map.values())
 
     logger.debug(f"[{user_id}] 2/3 发起 API 请求玩家所有成绩")
-    scores = await score_provider.fetch_player_scoreslist(
-        MaimaiPyParams(score_provider=provider, identifier=identifier)
-    )
+    scores = await provider.fetch_player_scores(params)
     try:
         data = get_level_process_data(songs, scores, raw_level, raw_plan)
     except ProcessDataError as e:
@@ -3025,7 +2984,6 @@ async def handle_fortune(
 async def handle_analysis(
     db_session: async_scoped_session,
     event: Event,
-    score_provider: MaimaiPyScoreProvider = Depends(get_maimaipy_provider),
 ):
     user_id = event.get_user_id()
 
@@ -3033,28 +2991,15 @@ async def handle_analysis(
         await _send_message(user_id, "管理员未配置乐曲标签，无法使用此功能喵", finish=True)
         return
 
-    provider = await MaimaiPyScoreProvider.auto_get_score_provider(db_session, user_id)
+    provider = await auto_get_score_provider(user_id, db_session)
+    await ensure_songs_cache(db_session)
 
-    logger.info(f"[{user_id}] 获取玩家底力表, 查分器类型: {type(provider)}")
+    logger.info(f"[{user_id}] 获取玩家底力表, 查分器名称: {provider.provider}")
     logger.debug(f"[{user_id}] 1/4 获得用户鉴权凭证...")
-
-    identifier = await MaimaiPyScoreProvider.auto_get_player_identifier(db_session, user_id, provider)
-    params = score_provider.ParamsType(provider, identifier)
+    params = await provider.resolve_params(db_session, user_id, require_full_scores=True)
 
     logger.debug(f"[{user_id}] 2/4 发起 API 请求玩家所有成绩")
-    if isinstance(provider, LXNSProvider):
-        user_bind_info = await UserBindInfoORM.get_user_bind_info(db_session, user_id)
-        if user_bind_info is None or user_bind_info.lxns_api_key is None:
-            await _send_message(
-                event.get_user_id(),
-                "你还没有绑定任何查分器喵，请先用 /bind 绑定一个查分器谢谢喵",
-                finish=True,
-            )
-            return  # Avoid TypeError.
-
-        identifier.credentials = user_bind_info.lxns_api_key
-        params = score_provider.ParamsType(provider, identifier)
-    player_scores = await score_provider.fetch_player_scoreslist(params)
+    player_scores = await provider.fetch_player_scores(params)
 
     logger.debug(f"[{user_id}] 3/4 计算玩家成分")
     player_scores.sort(key=lambda x: x.dx_rating, reverse=True)
@@ -3115,8 +3060,8 @@ async def handle_trend(
         try:
             player_info = await score_provider.fetch_player_info_by_qq(user_id)
             new_player_friend_code = player_info.friend_code
-        except ClientResponseError as e:
-            logger.warning(f"[{user_id}] 无法通过 QQ 号请求玩家数据: {e.code}: {e.message}")
+        except (ClientResponseError, PermissionError, LookupError) as e:
+            logger.warning(f"[{user_id}] 无法通过 QQ 号请求玩家数据: {e}")
 
             await _send_message(
                 user_id, "查询 Rating 趋势的操作需要绑定落雪查分器喵，还请使用 /bind 指令进行绑定喵呜", finish=True
@@ -3177,31 +3122,17 @@ async def handle_trend(
 async def handle_recommend(
     db_session: async_scoped_session,
     event: Event,
-    score_provider: MaimaiPyScoreProvider = Depends(get_maimaipy_provider),
 ):
     user_id = event.get_user_id()
-    provider = await MaimaiPyScoreProvider.auto_get_score_provider(db_session, user_id)
+    provider = await auto_get_score_provider(user_id, db_session)
+    await ensure_songs_cache(db_session)
 
-    logger.info(f"[{user_id}] 获取玩家推分推荐, 查分器类型: {type(provider)}")
+    logger.info(f"[{user_id}] 获取玩家推分推荐, 查分器名称: {provider.provider}")
     logger.debug(f"[{user_id}] 1/4 获得用户鉴权凭证...")
-
-    identifier = await MaimaiPyScoreProvider.auto_get_player_identifier(db_session, user_id, provider)
-    params = score_provider.ParamsType(provider, identifier)
+    params = await provider.resolve_params(db_session, user_id, require_full_scores=True)
 
     logger.debug(f"[{user_id}] 2/4 发起 API 请求玩家所有成绩")
-    if isinstance(provider, LXNSProvider):
-        user_bind_info = await UserBindInfoORM.get_user_bind_info(db_session, user_id)
-        if user_bind_info is None or user_bind_info.lxns_api_key is None:
-            await _send_message(
-                event.get_user_id(),
-                "你还没有绑定任何查分器喵，请先用 /bind 绑定一个查分器谢谢喵",
-                finish=True,
-            )
-            return  # Avoid TypeError.
-
-        identifier.credentials = user_bind_info.lxns_api_key
-        params = score_provider.ParamsType(provider, identifier)
-    player_scores = await score_provider.fetch_player_scoreslist(params)
+    player_scores = await provider.fetch_player_scores(params)
 
     logger.debug(f"[{user_id}] 3/4 计算推分推荐...")
     st = perf_counter()

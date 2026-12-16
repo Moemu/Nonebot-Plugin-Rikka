@@ -21,26 +21,24 @@ from .maimai import (
     BaseScoreProvider,
     DivingFishScoreProvider,
     LXNSScoreProvider,
-    MaimaiPyScoreProvider,
     PlayerMaiB50,
     PlayerMaiInfo,
     PlayerMaiScore,
+    PlayerNotBoundError,
     auto_get_score_provider,
     get_all_score_providers,
     get_divingfish_provider,
     get_lxns_provider,
-    get_maimaipy_provider,
 )
 
 __all__ = [
     # 舞萌DX
     "BaseScoreProvider",
+    "PlayerNotBoundError",
     "LXNSScoreProvider",
     "DivingFishScoreProvider",
-    "MaimaiPyScoreProvider",
     "get_lxns_provider",
     "get_divingfish_provider",
-    "get_maimaipy_provider",
     "get_all_score_providers",
     "auto_get_score_provider",
     "PlayerMaiInfo",

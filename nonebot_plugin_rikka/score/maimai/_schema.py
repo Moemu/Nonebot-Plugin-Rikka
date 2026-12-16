@@ -2,8 +2,6 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional
 
-from maimai_py import PlayerFrame, PlayerIcon, PlayerNamePlate, PlayerTrophy
-
 
 class SongDifficulty(int, Enum):
     """铺面难度"""
@@ -198,13 +196,13 @@ class PlayerMaiInfo:
     """阶级 ID"""
     friend_code: Optional[str] = None
     """好友码"""
-    trophy: Optional[PlayerTrophy] = None
+    trophy: Optional[PlayerMaiTrophy] = None
     """称号"""
-    icon: Optional[PlayerIcon] = None
+    icon: Optional[PlayerMaiCollection] = None
     """头像"""
-    name_plate: Optional[PlayerNamePlate] = None
+    name_plate: Optional[PlayerMaiCollection] = None
     """姓名框"""
-    frame: Optional[PlayerFrame] = None
+    frame: Optional[PlayerMaiCollection] = None
     """背景"""
     upload_time: Optional[str] = None
     """成绩上传时间"""

@@ -1,19 +1,21 @@
+from __future__ import annotations
+
 import asyncio
 import hashlib
 import time
-from dataclasses import dataclass, fields
-from typing import Any, Optional, TypedDict
+from dataclasses import dataclass, replace
+from typing import Any, Literal, Optional, TypedDict
 
-import httpx
+from aiohttp import ClientError, ClientResponseError
+from async_lru import alru_cache
 from nonebot import logger
 from nonebot_plugin_alconna import UniMessage
-from nonebot_plugin_orm import get_scoped_session
+from nonebot_plugin_orm import async_scoped_session, get_scoped_session
 
 from ....config import config
-from ....constants import MAI_VERSION_MAP
-from ....database import MaiSongORM
+from ....database import MaiSongORM, UserBindInfoORM
 from ....updater.songs import update_maimai_song_database
-from .._base import BaseScoreProvider
+from .._base import BaseScoreProvider, PlayerNotBoundError
 from .._schema import (
     PlayerMaiB50,
     PlayerMaiInfo,
@@ -24,6 +26,7 @@ from .._schema import (
     SongDifficulty,
     SongType,
 )
+from .._service import compute_b50_from_scores, enrich_scores_metadata
 
 # 水鱼查分器的成绩状态转换
 COMBO_ID_TO_NAME = ["", "fc", "fcp", "ap", "app"]
@@ -33,8 +36,8 @@ DIVINGFISH_SCOPE = "prober.profile.read prober.records.read prober.records.write
 
 
 class DivingFishCharts(TypedDict):
-    sd: list[dict]
-    dx: list[dict]
+    sd: list[dict[str, Any]]
+    dx: list[dict[str, Any]]
 
 
 class DivingFishBest50Response(TypedDict):
@@ -55,7 +58,7 @@ class DivingFishBest50Response(TypedDict):
 class DivingFishPlayerRecordsResponse(TypedDict):
     additional_rating: int
     """段位信息"""
-    records: list[dict]
+    records: list[dict[str, Any]]
     nickname: str
     """用户的昵称"""
     plate: str
@@ -75,7 +78,7 @@ class DivingFishRecord(TypedDict):
     dxScore: int
 
 
-@dataclass
+@dataclass(frozen=True)
 class DivingFishParams:
     user_id: str
 
@@ -88,20 +91,20 @@ class DivingFishScoreProvider(BaseScoreProvider[DivingFishParams]):
 
     def __init__(self) -> None:
         super().__init__()
-        self._client = httpx.AsyncClient(timeout=30)
+        # subject_ref -> (access_token, monotonic_expire_at)
+        self._token_cache: dict[str, tuple[str, float]] = {}
 
-        from .maimai import _divingfish_provider, maimai_client
-
-        self._access_token_cache = maimai_client._cache
-        self._oauth_token_namespace = _divingfish_provider.oauth_token_namespace
-
-    def _build_headers(self, auth_token: Optional[str]) -> dict:
-        """构造请求头，子类可覆盖以适配不同鉴权字段。"""
+    def _build_headers(self, auth_token: Optional[str]) -> dict[str, str]:
+        """构造请求头，使用 OAuth Bearer Token。"""
         return {"Authorization": f"Bearer {auth_token}"} if auth_token else {}
 
     @staticmethod
-    def check_divingfish_configure():
-        if config.divingfish_client_id and config.divingfish_client_secret:
+    def is_configured() -> bool:
+        return bool(config.divingfish_client_id and config.divingfish_client_secret)
+
+    @classmethod
+    def check_divingfish_configure(cls) -> None:
+        if cls.is_configured():
             return
         raise ValueError("Bot 未配置水鱼 OAuth，请联系管理员")
 
@@ -113,12 +116,31 @@ class DivingFishScoreProvider(BaseScoreProvider[DivingFishParams]):
     def mask_user(user_id: str) -> str:
         return f"User {user_id[:2]}****{user_id[-2:]}" if len(user_id) > 4 else "User ****"
 
-    async def poll(self, device_code: str, interval: int = 5, timeout: int = 600) -> dict:
-        deadline = time.time() + timeout
+    def _get_cached_token(self, subject: str) -> Optional[str]:
+        cached = self._token_cache.get(subject)
+        if cached is None:
+            return None
+        token, expire_at = cached
+        if time.monotonic() >= expire_at:
+            self._token_cache.pop(subject, None)
+            return None
+        return token
 
-        while time.time() < deadline:
+    def _set_cached_token(self, subject: str, token: str, expires_in: int) -> None:
+        ttl = max(int(expires_in) - 30, 0)
+        if ttl > 0:
+            self._token_cache[subject] = (token, time.monotonic() + ttl)
+
+    def _invalidate_token(self, user_id: str) -> None:
+        self._token_cache.pop(self.subject_ref(user_id), None)
+
+    async def poll(self, device_code: str, interval: int = 5, timeout: int = 600) -> dict[str, Any]:
+        session = await self._get_session()
+        deadline = time.monotonic() + timeout
+
+        while time.monotonic() < deadline:
             await asyncio.sleep(interval)
-            response = await self._client.post(
+            async with session.post(
                 f"{self.auth_url}/oauth/token",
                 data={
                     "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
@@ -126,25 +148,26 @@ class DivingFishScoreProvider(BaseScoreProvider[DivingFishParams]):
                     "client_id": config.divingfish_client_id,
                     "client_secret": config.divingfish_client_secret,
                 },
-                timeout=10,
-            )
-            if response.status_code == 200:
-                return response.json()
+            ) as response:
+                data: dict[str, Any] = await response.json()
+                if response.status == 200:
+                    return data
 
-            error = response.json().get("error")
-            if error == "authorization_pending":
-                continue
-            if error == "slow_down":
-                interval += 5
-                continue
-            raise RuntimeError(f"绑定失败: {error}")  # access_denied / expired_token
+                error = data.get("error")
+                if error == "authorization_pending":
+                    continue
+                if error == "slow_down":
+                    interval += 5
+                    continue
+                raise RuntimeError(f"绑定失败: {error}")  # access_denied / expired_token
         raise TimeoutError("用户未在有效期内完成绑定")
 
-    async def start_binding(self, user_id: str):
-        """向用户发起一次绑定。label 是给用户看的遮挡后展示串。"""
+    async def start_binding(self, user_id: str) -> None:
+        """向用户发起一次水鱼 OAuth 绑定。"""
         self.check_divingfish_configure()
+        session = await self._get_session()
 
-        response = await self._client.post(
+        async with session.post(
             f"{self.auth_url}/oauth/device_authorization",
             data={
                 "client_id": config.divingfish_client_id,
@@ -153,174 +176,193 @@ class DivingFishScoreProvider(BaseScoreProvider[DivingFishParams]):
                 "subject_ref": self.subject_ref(user_id),
                 "binding_label": self.mask_user(user_id),
             },
-            timeout=10,
-        )
-
-        response.raise_for_status()
-        data = response.json()
+        ) as response:
+            response.raise_for_status()
+            data: dict[str, Any] = await response.json()
 
         await UniMessage(f"请进入以下链接完成绑定: {data['verification_uri_complete']} (10 分钟内有效)").send()
 
         await self.poll(data["device_code"])
+        self._invalidate_token(user_id)
+        self.invalidate_records_cache(user_id)
 
-    async def access_token(self, user_id: str) -> str:
+    async def access_token(self, user_id: str, *, allow_interactive_bind: bool = True) -> str:
         self.check_divingfish_configure()
 
         subject = self.subject_ref(user_id)
-        token = await self._access_token_cache.get(subject, namespace=self._oauth_token_namespace)
-        if token:
-            return token
+        cached = self._get_cached_token(subject)
+        if cached:
+            return cached
 
-        response = await self._client.post(
+        session = await self._get_session()
+        async with session.post(
             f"{self.auth_url}/oauth/token",
             data={
                 "grant_type": "urn:diving-fish:params:oauth:grant-type:on-behalf-of",
                 "client_id": config.divingfish_client_id,
                 "client_secret": config.divingfish_client_secret,
-                "subject": "ref:" + self.subject_ref(user_id),
+                "subject": f"ref:{subject}",
                 "scope": DIVINGFISH_SCOPE,
             },
-            timeout=10,
-        )
+        ) as response:
+            data: dict[str, Any] = await response.json()
 
-        if response.status_code == 400 and response.json().get("error") == "consent_required":
-            await self.start_binding(user_id)
-            return await self.access_token(user_id)
+            if response.status == 400 and data.get("error") == "consent_required":
+                if allow_interactive_bind:
+                    await self.start_binding(user_id)
+                    return await self.access_token(user_id, allow_interactive_bind=False)
+                raise PermissionError("水鱼 OAuth 授权已失效或未授权，请重新使用 .bind divingfish 绑定")
 
-        response.raise_for_status()
+            if response.status == 429:
+                raise RuntimeError("水鱼 OAuth 请求过于频繁(429): 请稍后重试")
 
-        data = response.json()
-        expires_in = data["expires_in"]
-        token = data["access_token"]
-        await self._access_token_cache.set(
-            subject, token, ttl=max(expires_in - 30, 0), namespace=self._oauth_token_namespace
-        )
+            if response.status != 200:
+                error_desc = data.get("error_description") or data.get("error") or f"HTTP {response.status}"
+                raise PermissionError(f"获取水鱼 OAuth 令牌失败: {error_desc}")
 
-        return data["access_token"]
+        token = str(data["access_token"])
+        expires_in = int(data.get("expires_in", 300))
+        self._set_cached_token(subject, token, expires_in)
+        return token
+
+    async def _request_bearer(
+        self,
+        user_id: str,
+        method: Literal["GET", "POST"],
+        endpoint: str,
+        *,
+        json_body: Optional[Any] = None,
+    ) -> Any:
+        """携带 OAuth Bearer Token 请求水鱼接口，遇到 401 时刷新令牌并重试一次。"""
+        session = await self._get_session()
+        url = f"{self.base_url.rstrip('/')}/{endpoint.lstrip('/')}"
+
+        for attempt in range(2):
+            token = await self.access_token(user_id)
+            headers = self._build_headers(token)
+            try:
+                async with session.request(method, url, headers=headers, json=json_body) as resp:
+                    if resp.status == 401 and attempt == 0:
+                        self._invalidate_token(user_id)
+                        continue
+                    resp.raise_for_status()
+                    return await resp.json()
+            except ClientResponseError as e:
+                mapped = self._map_http_error(e, url)
+                if mapped is e:
+                    raise
+                raise mapped from e
+
+        raise PermissionError(f"水鱼查分器鉴权失败: {url}")
 
     @staticmethod
-    def _score_unpack(raw_score: dict) -> PlayerMaiScore:
-        raw_score["song_difficulty"] = SongDifficulty(raw_score["level_index"])
-        raw_score["fc"] = ScoreFCType(raw_score["fc"]) if raw_score.get("fc") else None
-        raw_score["fs"] = ScoreFSType(raw_score["fs"]) if raw_score.get("fs") else None
-        raw_score["rate"] = ScoreRateType(raw_score["rate"])
-        raw_score["song_type"] = SongType("standard" if raw_score["type"] == "SD" else "dx")
+    def _score_unpack(raw_score: dict[str, Any]) -> PlayerMaiScore:
+        raw_id = int(raw_score["song_id"])
+        raw_type = str(raw_score.get("type") or "").upper()
+        if raw_id >= 100000:
+            song_type = SongType.UTAGE
+            song_id = raw_id
+        elif raw_type == "DX" or raw_id >= 10000:
+            song_type = SongType.DX
+            song_id = raw_id % 10000
+        else:
+            song_type = SongType.STANDARD
+            song_id = raw_id % 10000
 
-        valid_keys = {f.name for f in fields(PlayerMaiScore)}
-        filtered = {k: v for k, v in raw_score.items() if k in valid_keys}
-        filtered["song_name"] = raw_score["title"]
-        filtered["song_level"] = raw_score["level"]
-        filtered["dx_score"] = raw_score["dxScore"]
-        filtered["dx_rating"] = raw_score["ra"]
-        filtered["dx_star"] = 0  # unsupported.
+        fc_raw = raw_score.get("fc")
+        fs_raw = raw_score.get("fs")
 
-        return PlayerMaiScore(**filtered)
+        return PlayerMaiScore(
+            song_id=song_id,
+            song_name=str(raw_score.get("title") or ""),
+            song_type=song_type,
+            song_level=str(raw_score.get("level") or ""),
+            song_difficulty=SongDifficulty(int(raw_score["level_index"])),
+            achievements=float(raw_score.get("achievements") or 0.0),
+            dx_score=int(raw_score.get("dxScore") or 0),
+            dx_star=0,  # 由本地曲库物量补充计算
+            dx_rating=float(raw_score.get("ra") or 0.0),
+            rate=ScoreRateType(str(raw_score["rate"]).lower()),
+            fc=ScoreFCType(str(fc_raw).lower()) if fc_raw else None,
+            fs=ScoreFSType(str(fs_raw).lower()) if fs_raw else None,
+        )
 
-    async def fetch_player_info(self, params: DivingFishParams) -> PlayerMaiInfo:
-        """
-        获取玩家信息(水鱼不支持获取收藏品信息)
-        """
-        endpoint = "player/records"
-        access_token = await self.access_token(params.user_id)
+    async def resolve_params(
+        self,
+        session: async_scoped_session,
+        user_id: str,
+        *,
+        require_full_scores: bool = False,
+    ) -> DivingFishParams:
+        del require_full_scores  # 水鱼 OAuth 统一可访问全量记录
+        self.check_divingfish_configure()
+        bind_info = await UserBindInfoORM.get_user_bind_info(session, user_id)
+        if not bind_info or not bind_info.diving_fish_oauth:
+            raise PlayerNotBoundError("你还未绑定水鱼查分器，请使用 .bind divingfish 进行绑定！")
+        return DivingFishParams(user_id=user_id)
 
-        data: DivingFishPlayerRecordsResponse = await self._get_resp(endpoint, auth_token=access_token)
+    @alru_cache(maxsize=128, ttl=10 * 60)
+    async def _fetch_player_records_cached(self, user_id: str) -> DivingFishPlayerRecordsResponse:
+        return await self._request_bearer(user_id, "GET", "player/records")
 
-        return PlayerMaiInfo(data["nickname"], data["rating"], 0, 0)
-
-    async def fetch_player_b50(self, params: DivingFishParams) -> PlayerMaiB50:
-        """
-        获得玩家 Best50 信息
-        """
-        endpoint = "query/player"
-        access_token = await self.access_token(params.user_id)
-
-        data: DivingFishBest50Response = await self._post_resp(endpoint, auth_token=access_token)
-
-        standard_scores = []
-        dx_scores = []
-
-        for raw_score in data["charts"]["sd"]:
-            score = self._score_unpack(raw_score)
-            standard_scores.append(score)
-
-        for raw_score in data["charts"]["dx"]:
-            score = self._score_unpack(raw_score)
-            dx_scores.append(score)
-
-        b50 = PlayerMaiB50(standard=standard_scores, dx=dx_scores)
-        return b50
+    def invalidate_records_cache(self, user_id: str) -> None:
+        """上传或重新绑定后清除指定用户的水鱼记录缓存。"""
+        self._fetch_player_records_cached.cache_invalidate(user_id)
 
     async def fetch_player_records(self, params: DivingFishParams) -> DivingFishPlayerRecordsResponse:
-        """
-        获取玩家完整游玩记录
-        """
-        endpoint = "player/records"
-        access_token = await self.access_token(params.user_id)
+        """获取玩家完整游玩记录（带 10 分钟内存缓存）。"""
+        return await self._fetch_player_records_cached(params.user_id)
 
-        data: DivingFishPlayerRecordsResponse = await self._get_resp(endpoint, auth_token=access_token)
+    async def fetch_player_info(self, params: DivingFishParams) -> PlayerMaiInfo:
+        """获取玩家信息（水鱼不支持收藏品信息）。"""
+        data = await self.fetch_player_records(params)
+        return PlayerMaiInfo(name=str(data["nickname"]), rating=int(data["rating"]))
 
-        return data
+    async def fetch_player_scores(self, params: DivingFishParams) -> list[PlayerMaiScore]:
+        """获取玩家完整成绩，并用本地曲库补全 DX 星级与定数。"""
+        data = await self.fetch_player_records(params)
+        unpacked = [self._score_unpack(raw) for raw in data.get("records", [])]
+        enriched = enrich_scores_metadata(unpacked, MaiSongORM._cache)
+        return [replace(score) for score in enriched]
 
-    async def fetch_player_ap50(self, params: DivingFishParams) -> PlayerMaiB50:
-        """
-        获取玩家 AP 50
-        """
-        _CURRENT_VERSION = list(MAI_VERSION_MAP.keys())[-1]
+    async def fetch_player_b50(self, params: DivingFishParams) -> PlayerMaiB50:
+        """基于 OAuth 全量游玩记录本地计算 Best 50（旧版本 B35 + 现版本 B15）。"""
+        scores = await self.fetch_player_scores(params)
+        return compute_b50_from_scores(scores, MaiSongORM._cache)
 
-        logger.debug("通过水鱼查分器间接查询 AP 50...")
-        logger.debug("1/2 获取完整游玩记录")
-
-        datas = await self.fetch_player_records(params)
-        records = datas["records"]
-        ap_records = [record for record in records if record["fc"] in ["ap", "app"]]
-
-        logger.debug("2/2 划分版本信息")
-
-        session = get_scoped_session()
-        old_version_records = []
-        current_vesion_records = []
-
-        for record in ap_records:
-            song_id = record["song_id"] if record["type"].lower() != "dx" else record["song_id"] - 10000
-            song = await MaiSongORM.get_song_info(session, song_id)
-            is_current_version = song.version // 100 == _CURRENT_VERSION
-
-            if is_current_version:
-                current_vesion_records.append(record)
-            else:
-                old_version_records.append(record)
-
-        old_version_records.sort(key=lambda x: x["ra"], reverse=True)
-        current_vesion_records.sort(key=lambda x: x["ra"], reverse=True)
-
-        standard_scores = [self._score_unpack(record) for record in old_version_records[:35]]
-        dx_scores = [self._score_unpack(record) for record in current_vesion_records[:15]]
-
-        ap50 = PlayerMaiB50(standard=standard_scores, dx=dx_scores)
-        return ap50
+    async def fetch_player_song_scores(
+        self,
+        params: DivingFishParams,
+        song_id: int,
+        song_type: SongType,
+    ) -> list[PlayerMaiScore]:
+        """通过水鱼单曲接口获取玩家在指定乐曲与谱面类型下的各难度成绩。"""
+        base_id = song_id % 10000 if song_type != SongType.UTAGE else song_id
+        df_music_id = base_id + 10000 if song_type == SongType.DX else base_id
+        data: dict[str, list[dict[str, Any]]] = await self._request_bearer(
+            params.user_id,
+            "POST",
+            "player/record",
+            json_body={"music_id": [df_music_id]},
+        )
+        raw_scores = [record for records in data.values() for record in records]
+        unpacked = [self._score_unpack(raw) for raw in raw_scores]
+        filtered = [score for score in unpacked if score.song_type == song_type]
+        return enrich_scores_metadata(filtered, MaiSongORM._cache)
 
     @staticmethod
     def _get_song_title(music_id: int) -> Optional[str]:
-        """根据 musicId 获取曲名"""
-        if music_id >= 10000:
-            # DX 谱面，ID 减去 10000 后再查询
-            base_id = music_id - 10000
-        else:
-            base_id = music_id
-
-        # 尝试直接获取
+        """根据 musicId 获取曲名。"""
+        base_id = music_id - 10000 if music_id >= 10000 else music_id
         song = MaiSongORM.get_song_sync(base_id)
-        if song:
-            return song.title
-
-        return None
+        return song.title if song else None
 
     async def convert_to_diving_fish_format(
         self,
         scores: list[dict[str, Any]],
     ) -> list[DivingFishRecord]:
-        """将 UserMusicDetail 列表转换为水鱼查分器格式"""
-        df_list = []
+        """将 UserMusicDetail 列表转换为水鱼查分器格式。"""
+        df_list: list[DivingFishRecord] = []
         send_warning_message = False
         updated = False
         for score in scores:
@@ -349,11 +391,9 @@ class DivingFishScoreProvider(BaseScoreProvider[DivingFishParams]):
                     send_warning_message = True
                 continue
 
-            # 判断谱面类型 (heuristic)
             notes_type = "DX" if music_id >= 10000 else "SD"
 
             try:
-                # 确保索引不越界
                 combo_status = score["comboStatus"]
                 sync_status = score["syncStatus"]
 
@@ -377,19 +417,17 @@ class DivingFishScoreProvider(BaseScoreProvider[DivingFishParams]):
         return df_list
 
     async def upload_to_diving_fish(self, params: DivingFishParams, payload: list[DivingFishRecord]) -> None:
-        """上传成绩到水鱼查分器"""
+        """上传成绩到水鱼查分器，成功后失效该用户本地成绩缓存。"""
         logger.info(f"准备上传 {len(payload)} 条记录到水鱼查分器...")
-        access_token = await self.access_token(params.user_id)
-
         try:
-            await self._post_resp(
-                "/player/update_records",
-                params=payload,
-                auth_token=access_token,
+            await self._request_bearer(
+                params.user_id,
+                "POST",
+                "player/update_records",
+                json_body=payload,
             )
-
+            self.invalidate_records_cache(params.user_id)
             logger.info("水鱼查分器上传成功！")
-
-        except httpx.RequestError as e:
+        except ClientError as e:
             logger.error(f"水鱼查分器连接失败: {e}")
             raise

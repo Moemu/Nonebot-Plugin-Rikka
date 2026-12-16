@@ -25,7 +25,7 @@ class Config(BaseModel):
     """水鱼查分器 Client Secret"""
 
     enable_arcade_provider: bool = False
-    """启用 Maimai.py 的机台源查询"""
+    """启用机台源查询（用于 PC 数导入与机台交互）"""
     enable_arcade_write: bool = False
     """启用机台写入操作（六倍票、强制登出、解锁铺面等）"""
     arcade_provider_http_proxy: Optional[str] = None
