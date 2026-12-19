@@ -31,6 +31,9 @@ from nonebot_plugin_rikka.functions.analysis import (  # noqa: E402
     PlayerStrength,
     get_player_strength,
 )
+from nonebot_plugin_rikka.functions.command_help import (  # noqa: E402
+    build_help_sections,
+)
 from nonebot_plugin_rikka.functions.n50 import calc_dx_rating  # noqa: E402
 from nonebot_plugin_rikka.functions.recommend_songs import (  # noqa: E402
     RecommendSong,
@@ -55,6 +58,7 @@ from nonebot_plugin_rikka.painters.chunithm import (  # noqa: E402
     build_chu_scorelist_html,
     build_chu_song_html,
 )
+from nonebot_plugin_rikka.painters.help import build_help_html  # noqa: E402
 from nonebot_plugin_rikka.painters.maimai import (  # noqa: E402
     build_analysis_html,
     build_best50_html,
@@ -736,6 +740,16 @@ async def render_all(out: Path, save_html: bool) -> None:
                 timestamp=stamp,
             ),
             1080,
+        ),
+        "help": (build_help_html(build_help_sections(), timestamp=stamp), 1440),
+        "help_mai": (
+            build_help_html(
+                build_help_sections(root="mai"),
+                title="舞萌 DX 子指令",
+                subtitle="使用 .mai <子指令> 调用，b50 / minfo 等也可以直接作为命令发送",
+                timestamp=stamp,
+            ),
+            1440,
         ),
     }
     for name, (html, width) in jobs.items():
