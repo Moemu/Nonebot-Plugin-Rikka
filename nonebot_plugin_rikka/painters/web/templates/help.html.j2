@@ -1,0 +1,87 @@
+{% extends "base.html.j2" %}
+{% import "components.html.j2" as ui %}
+
+{#
+  指令帮助卡（.help）。
+
+  数据来自 ``functions.command_help``：命令、分组、用法、描述全部取自 Alconna 元数据，
+  模板只负责排版；沿用成绩图的浅色扁平基调（左脊色条 + 统一 18px 实体标签 + 菱形装饰）。
+#}
+
+{# 子指令 / 快捷触发行：左列用法（等宽数字字体 + 中文回退），右列描述 #}
+{% macro entry_row(e) %}
+<div class="flex items-start gap-3">
+  <span class="num w-[252px] shrink-0 text-[13px] leading-[20px] text-ink">{{ e.usage }}</span>
+  <span class="min-w-0 flex-1 text-[13px] leading-[20px] text-ink-2">
+    {{ e.description }}
+    {% if e.note %}<span class="text-ink-3">（{{ e.note }}）</span>{% endif %}
+    {% if e.aliases %}<span class="text-ink-3"> · 别名 {{ e.aliases | join(' / ') }}</span>{% endif %}
+  </span>
+</div>
+{% endmacro %}
+
+{# 命令块：主行（用法 + 描述 + 备注标签）与两列排布的子指令列表 #}
+{% macro command_block(c, first) %}
+<article class="flex flex-col gap-2.5 px-5 py-3.5 {{ '' if first else 'border-t border-t-line-soft' }} {{ 'opacity-60' if not c.available }}">
+  <div class="flex items-start gap-4">
+    <div class="flex w-[292px] shrink-0 flex-col gap-1">
+      <span class="num text-[14px] leading-[20px] text-ink">{{ c.usage }}</span>
+      {% if c.aliases %}
+      <span class="text-[12px] leading-[16px] text-ink-3">别名 {{ c.aliases | join(' / ') }}</span>
+      {% endif %}
+    </div>
+    <div class="flex min-w-0 flex-1 items-start gap-2">
+      <span class="text-[13.5px] leading-[20px] text-ink-2">{{ c.description }}</span>
+      {% if c.note %}{{ ui.badge('meta-lock' if not c.available else 'meta-neutral', c.note) }}{% endif %}
+    </div>
+  </div>
+  {% if c.entries %}
+  <div class="ml-[3px] grid grid-cols-2 gap-x-6 gap-y-1.5 border-l-2 border-l-line-soft pl-4">
+    {% for e in c.entries %}{{ entry_row(e) }}{% endfor %}
+  </div>
+  {% endif %}
+</article>
+{% endmacro %}
+
+{% block content %}
+{# ── 页头：品牌标 + 标题 + 指令规模 ── #}
+<header class="flex items-stretch gap-4">
+  <div class="flex w-[96px] shrink-0 items-center justify-center rounded-xl bg-card ring-2 ring-ink shadow-[0_3px_0_#17161E]">
+    {% if mark %}
+    <img class="h-[68px] w-[68px] rounded-full ring-1 ring-ink/20" src="{{ mark }}" alt="">
+    {% else %}
+    <span class="h-5 w-5 rotate-45 bg-rose"></span>
+    {% endif %}
+  </div>
+  <div class="flex min-w-0 flex-1 flex-col justify-between rounded-xl border border-line bg-card px-6 py-4 shadow-[0_2px_0_rgba(23,22,30,0.05)]">
+    <div class="flex flex-col gap-1.5">
+      <h1 class="text-[24px] leading-[31px] tracking-[-0.01em] text-ink">{{ title }}</h1>
+      <div class="text-[13.5px] leading-[18px] text-ink-2">{{ subtitle }}</div>
+    </div>
+    <div class="grid grid-cols-3 items-center divide-x divide-line-soft border-t border-line-soft pt-3">
+      {% for label, value in metrics %}
+      <div class="flex flex-col gap-1 {{ '' if loop.first else 'pl-5' }} {{ '' if loop.last else 'pr-3' }}">
+        <span class="num text-[11px] leading-none tracking-[0.06em] text-ink-3">{{ label }}</span>
+        <span class="truncate text-[17px] leading-[21px] text-ink tabular-nums">{{ value }}</span>
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+</header>
+
+{# ── 各分组 ── #}
+{% for s in sections %}
+<section class="flex flex-col gap-2.5">
+  {{ ui.section_header(s.title, s.stats) }}
+  <div class="overflow-hidden rounded-xl border border-line bg-card shadow-[0_2px_0_rgba(23,22,30,0.05)]">
+    {% for c in s.commands %}{{ command_block(c, loop.first) }}{% endfor %}
+    {% if s.entries %}
+    <div class="grid grid-cols-2 gap-x-6 gap-y-1.5 px-5 py-3 {{ '' if not s.commands else 'border-t border-t-line-soft' }}">
+      {% for e in s.entries %}{{ entry_row(e) }}{% endfor %}
+    </div>
+    {% endif %}  </div>
+</section>
+{% endfor %}
+
+{{ ui.footer(mark, credit, repo, source_time) }}
+{% endblock %}

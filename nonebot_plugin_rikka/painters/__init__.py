@@ -13,6 +13,7 @@ v2.4.1 后续版本的排版是由 [@Moemu](https://github.com/Moemu) 使用 Gem
 """
 
 from .chunithm import render_chu_bests, render_chu_scorelist, render_chu_song
+from .help import render_help
 from .maimai import (
     render_analysis,
     render_best50,
@@ -28,6 +29,7 @@ __all__ = [
     "render_chu_bests",
     "render_chu_scorelist",
     "render_chu_song",
+    "render_help",
     "render_mai_song",
     "render_rating_trend",
     "render_recommend",
