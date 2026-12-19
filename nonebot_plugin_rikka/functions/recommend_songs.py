@@ -14,7 +14,7 @@ from ..models.song import MaiSong, SongDifficulty
 from ..score.maimai import PlayerMaiScore
 from .analysis import get_player_strength
 from .n50 import calc_dx_rating
-from .song_tags import SONG_TAGS_DATA_AVAILABLE, get_song_by_tags, get_songs_tags
+from .song_tags import get_song_by_tags, get_songs_tags, is_song_tags_available
 
 
 @dataclass
@@ -107,7 +107,7 @@ def get_player_raise_score_songs(
             total_recommended_songs.append((song, difficulty))
 
     # 根据铺面优势继续添加推荐曲目(铺面系数)
-    if SONG_TAGS_DATA_AVAILABLE:
+    if is_song_tags_available():
         # 首先从 B100 中获得玩家的优势
         player_strengths = get_player_strength(scores[:100])
         # 前 3 铺面配置
@@ -226,8 +226,8 @@ def get_player_raise_score_songs(
         logger.debug("筛选后的曲目数量不足 50 条，尝试降低筛选模式后重试")
         return get_player_raise_score_songs(scores, min_dx_rating, filter_mode=filter_mode - 1)  # type: ignore
 
-    # 随机选取 7 首推荐曲目
+    # 随机选取 10 首推荐曲目
     return RecommendSongs(
-        old_version=sample(recommended_songs_std, min(7, len(recommended_songs_std))),
-        new_version=sample(recommended_songs_dx, min(7, len(recommended_songs_dx))),
+        old_version=sample(recommended_songs_std, min(10, len(recommended_songs_std))),
+        new_version=sample(recommended_songs_dx, min(10, len(recommended_songs_dx))),
     )

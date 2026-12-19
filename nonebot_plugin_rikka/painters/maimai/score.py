@@ -1,172 +1,146 @@
-from typing import List, Optional
+"""舞萌成绩列表图（Recent 50 / 分页成绩列表）与推分推荐图。
 
-from PIL import Image
+``render_scorelist`` 与 ``b50`` 共用同一套 Jinja2 模板与卡片样式。
+"""
+
+from __future__ import annotations
+
+from typing import Any, Optional
 
 from ...functions.recommend_songs import RecommendSong, RecommendSongs
 from ...score.maimai import PlayerMaiInfo, PlayerMaiScore
-from ..utils import change_column_width, coloum_width, find_all_clear_rank
-from ._base import ScoreBaseImage
-from ._config import COVER_DIR, PIC_DIR
+from ..web import capture, format_footer_time, render_html
+from .b50 import (
+    CHART_KINDS,
+    CREDIT,
+    REPO,
+    WIDTH,
+    MaxDxScore,
+    lookup_max_dx_score,
+    player_view,
+    section_view,
+)
+from .theme import DIFFICULTY_KEYS, FONTS, song_cover_url
+
+MIN_HEIGHT = 1573
+"""单分区满 50 曲（10 行 × 5 列）时的整页高度。"""
 
 
-class DrawScores(ScoreBaseImage):
-    """
-    绘制成绩列表图
-    """
+def build_scorelist_html(
+    player: PlayerMaiInfo,
+    scores: list[PlayerMaiScore],
+    title: str = "RECENT 50",
+    *,
+    provider: Optional[str] = None,
+    max_dx_score: MaxDxScore = lookup_max_dx_score,
+    timestamp: Optional[str] = None,
+) -> str:
+    """把单分区成绩列表（Recent 50 / 条件筛选列表）渲染为完整 HTML。"""
+    page_scores = scores[:50]
+    levels = [s.song_level_value for s in page_scores if s.song_level_value]
+    avg_ach = f"{sum(s.achievements for s in page_scores) / len(page_scores):.2f}%" if page_scores else "-"
+    metrics = [
+        ("COUNT", str(len(page_scores))),
+        ("AVG ACH", avg_ach),
+        ("AVG CONST", f"{sum(levels) / len(levels):.2f}" if levels else "-"),
+    ]
 
-    def __init__(self, image: Optional[Image.Image] = None) -> None:
-        """
-        初始化 DrawScore
+    return render_html(
+        "maimai/b50.html.j2",
+        FONTS,
+        width=WIDTH,
+        min_height=MIN_HEIGHT,
+        credit=CREDIT,
+        repo=REPO,
+        source_time=format_footer_time(provider=provider, sync_date=player.upload_time, timestamp=timestamp),
+        player=player_view(player, metrics),
+        sections=[section_view(title, page_scores, max_dx_score)],
+        analysis=None,
+    )
 
-        :param image: 基础图片对象
-        """
-        super().__init__(image)
 
-    def _draw_score_background(self) -> None:
-        self._im.alpha_composite(self._get_image(PIC_DIR / "aurora.png", size=(1400, 220), convert_rgba=True))
-        self._im.alpha_composite(self._get_image(PIC_DIR / "bg_shines.png", convert_rgba=True), (34, 0))
-        self._im.alpha_composite(
-            self._get_image(PIC_DIR / "rainbow.png", convert_rgba=True), (319, self._im.size[1] - 643)
-        )
-        self._im.alpha_composite(
-            self._get_image(PIC_DIR / "rainbow_bottom.png", size=(1200, 200), convert_rgba=True),
-            (100, self._im.size[1] - 343),
-        )
-        pattern_bg = self._get_image(PIC_DIR / "pattern.png")
-        for h in range((self._im.size[1] // 358) + 1):
-            self._im.alpha_composite(pattern_bg, (0, (358 + 7) * h))
+async def render_scorelist(
+    player: PlayerMaiInfo,
+    scores: list[PlayerMaiScore],
+    title: str = "RECENT 50",
+    *,
+    provider: Optional[str] = None,
+) -> bytes:
+    """渲染舞萌 Recent 50 / 分页成绩列表，返回 PNG。"""
+    return await capture(build_scorelist_html(player, scores, title, provider=provider), width=WIDTH)
 
-    def _get_rise_bg(self, level_index: int) -> Image.Image:
-        rise_paths = [
-            PIC_DIR / "rise_score_basic.png",
-            PIC_DIR / "rise_score_advanced.png",
-            PIC_DIR / "rise_score_expert.png",
-            PIC_DIR / "rise_score_master.png",
-            PIC_DIR / "rise_score_remaster.png",
-        ]
-        return self._get_image(rise_paths[level_index])
 
-    def draw_scorelist(self, player_info: PlayerMaiInfo, scores: List[PlayerMaiScore], title: str) -> Image.Image:
-        """
-        绘制分页成绩列表
+def recommend_card_view(song: RecommendSong, floor: int) -> dict[str, Any]:
+    kind, kind_style = CHART_KINDS.get(song.type, ("SD", "chart-sd"))
+    diff_key = DIFFICULTY_KEYS[min(max(song.level_index, 0), len(DIFFICULTY_KEYS) - 1)]
+    return {
+        "cover": song_cover_url(song.song_id),
+        "kind": kind,
+        "kind_style": kind_style,
+        "title": song.title,
+        "diff_key": diff_key,
+        "song_id": song.song_id,
+        "level": f"{song.difficulty_value:.1f}",
+        "fit": f"{song.difficulty_value_fit:.2f}",
+        "target": f"{song.target_achievements:.4f}",
+        "current": f"{song.old_achievements:.4f}" if song.old_achievements else None,
+        "rating": song.target_dx_rating,
+        "gain": song.target_dx_rating - floor,
+    }
 
-        :param player_info: 玩家信息
-        :param scores: 成绩列表
-        :param title: 标题
-        :return: 绘制后的图片
-        """
-        self.reset_im()
-        self._draw_score_background()
 
-        all_clear_rank = find_all_clear_rank(scores)
-        self.draw_profile(player_info, all_clear_rank)
+def recommend_section_view(title: str, songs: list[RecommendSong], floor: int) -> dict[str, Any]:
+    gains = [song.target_dx_rating - floor for song in songs]
+    return {
+        "title": title,
+        "stats": [
+            ("AVG GAIN", f"+{sum(gains) / len(gains):.1f}" if gains else "-"),
+            ("MAX GAIN", f"+{max(gains)}" if gains else "-"),
+        ],
+        "cards": [recommend_card_view(song, floor) for song in songs],
+    }
 
-        # Draw title
-        self._im.alpha_composite(self.title_lengthen_bg, (475, 200))
-        if len(title) < 12:
-            self._sy.draw(700, 245, 28, title, self.text_color, "mm")
-        else:
-            self._sy.draw(700, 245, 22, title, self.text_color, "mm")
 
-        scores = scores[:50]
-        self.whiledraw(scores, 320)
+def build_recommend_html(
+    player: PlayerMaiInfo,
+    songs: RecommendSongs,
+    *,
+    min_dx_rating: int,
+    provider: Optional[str] = None,
+    timestamp: Optional[str] = None,
+) -> str:
+    """推分推荐数据 → 完整 HTML；卡片上的 Rating 增量相对 B50 底线 ``min_dx_rating`` 计算。"""
+    picks = songs.old_version + songs.new_version
+    levels = [song.difficulty_value for song in picks]
+    metrics = [
+        ("B50 FLOOR", str(min_dx_rating)),
+        ("COUNT", str(len(picks))),
+        ("AVG CONST", f"{sum(levels) / len(levels):.2f}" if levels else "-"),
+    ]
 
-        self.draw_footer()
+    return render_html(
+        "maimai/recommend.html.j2",
+        FONTS,
+        width=WIDTH,
+        credit=CREDIT,
+        repo=REPO,
+        source_time=format_footer_time(provider=provider, sync_date=player.upload_time, timestamp=timestamp),
+        player=player_view(player, metrics),
+        sections=[
+            recommend_section_view("旧版本谱面推荐", songs.old_version, min_dx_rating),
+            recommend_section_view("新版本谱面推荐", songs.new_version, min_dx_rating),
+        ],
+    )
 
-        return self._im
 
-    def whilerisepic(self, datas: List[RecommendSong], low_score: int, isdx: bool):
-        """
-        循环绘制上分推荐数据
-        """
-        scale = 1.3
-
-        def sv(v: int) -> int:
-            return int(round(v * scale))
-
-        y = sv(120)
-        for index, data in enumerate(datas):
-            x = sv(550) if isdx else sv(50)
-            y += sv(150) if index != 0 else 0
-
-            rise_bg = self._get_rise_bg(data.level_index)
-            rise_bg = rise_bg.resize((sv(rise_bg.size[0]), sv(rise_bg.size[1])))
-            self._im.alpha_composite(rise_bg, (x + sv(30), y))
-
-            # Cover
-            cover_path = COVER_DIR / f"{data.song_id}.png"
-            if not cover_path.exists():
-                cover_path = COVER_DIR / f"{data.song_id + 10000}.png"
-
-            if not cover_path.exists():
-                # Fallback or handle missing cover
-                cover = Image.new("RGBA", (sv(80), sv(80)), (0, 0, 0, 0))
-            else:
-                cover = Image.open(cover_path).resize((sv(80), sv(80)))
-
-            self._im.alpha_composite(cover, (x + sv(55), y + sv(40)))
-
-            # Song info
-            title = data.title
-            if coloum_width(title) > 26:
-                title = change_column_width(title, 25) + "..."
-            self._sy.draw(x + sv(142), y + sv(44), sv(17), title, self.t_color[data.level_index], "lm")
-            self._tb.draw(x + sv(55), y + sv(130), sv(12), f"ID: {data.song_id}", self.id_color[data.level_index], "lm")
-            self._im.alpha_composite(
-                Image.open(PIC_DIR / f'{"DX" if data.type == "dx" else "SD"}.png').resize((sv(30), sv(11))),
-                (x + sv(105), y + sv(125)),
-            )
-
-            # Score
-            self._tb.draw(
-                x + sv(210),
-                y + sv(81),
-                sv(27),
-                f"{data.old_achievements:.4f}%",
-                self.t_color[data.level_index],
-                anchor="mm",
-            )
-            self._tb.draw(
-                x + sv(375),
-                y + sv(81),
-                sv(27),
-                f"{data.target_achievements:.4f}%",
-                self.t_color[data.level_index],
-                anchor="mm",
-            )
-
-            increase_ra = data.target_dx_rating - low_score
-
-            self._tb.draw(
-                x + sv(150),
-                y + sv(124),
-                sv(18),
-                f"Diff {data.difficulty_value:.1f}({data.difficulty_value_fit:.2f})",
-                self.id_color[data.level_index],
-                "lm",
-            )
-            self._tb.draw(
-                x + sv(360),
-                y + sv(124),
-                sv(18),
-                f"Ra {data.target_dx_rating}(+{increase_ra})",
-                self.id_color[data.level_index],
-                "lm",
-            )
-
-    def draw_rise(self, songs: RecommendSongs, min_dx_rating: int) -> Image.Image:
-        """
-        绘制上分数据表
-        """
-        self.reset_im()
-
-        title_bg = self.title_lengthen_bg.copy().resize((450, 100))
-        self._im.alpha_composite(title_bg, (150, 30))
-        self._sy.draw(375, 75, 30, "旧版本谱面推荐", self.text_color, "mm")
-        self.whilerisepic(songs.old_version, min_dx_rating, False)
-        self._im.alpha_composite(title_bg, (825, 30))
-        self._sy.draw(1050, 75, 30, "新版本谱面推荐", self.text_color, "mm")
-        self.whilerisepic(songs.new_version, min_dx_rating, True)
-
-        self.draw_footer()
-        return self._im
+async def render_recommend(
+    player: PlayerMaiInfo,
+    songs: RecommendSongs,
+    *,
+    min_dx_rating: int,
+    provider: Optional[str] = None,
+) -> bytes:
+    """渲染推分推荐图，返回 PNG。"""
+    return await capture(
+        build_recommend_html(player, songs, min_dx_rating=min_dx_rating, provider=provider), width=WIDTH
+    )

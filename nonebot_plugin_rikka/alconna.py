@@ -47,7 +47,7 @@ from .database import (
     QueueStoreORM,
     UserBindInfoORM,
 )
-from .database.crud import ChuSongORM
+from .database.crud import ChuSongAliasORM, ChuSongORM
 from .extra_proxy import (
     download_update_packages,
     get_maistatus,
@@ -94,16 +94,15 @@ from .functions.queue import (
     parse_queue_keyword,
 )
 from .functions.recommend_songs import get_player_raise_score_songs
-from .functions.song_tags import SONG_TAGS_DATA_AVAILABLE, get_songs_tags
+from .functions.song_tags import (
+    get_songs_tags,
+    is_song_tags_available,
+    update_local_tags_file,
+)
 from .models.chu_song import ChuSong
 from .models.queue import parse_aliases, parse_machines
 from .models.song import MaiSong
-from .painters import (
-    DrawScores,
-    draw_player_rating_trend,
-    draw_player_strength_analysis,
-    image_to_bytes,
-)
+from .painters.web.render import PROVIDER_CN_NAMES
 from .renderer import ChuPicRenderer, MaiPicRenderer
 from .score.chunithm import (
     LXNSChuScoreProvider,
@@ -125,8 +124,8 @@ from .score.maimai import (
     filter_scores,
     get_divingfish_provider,
     get_lxns_provider,
+    parse_rating_trend,
 )
-from .score.maimai.providers.lxns import LXNSRatingTrend
 from .updater.songs import (
     update_chu_song_database,
     update_local_chart_file,
@@ -137,6 +136,20 @@ from .utils import get_chusong_by_id_or_alias, get_maisong_by_id_or_alias, is_fl
 
 renderer = MaiPicRenderer()
 chu_renderer = ChuPicRenderer()
+
+
+def _format_elapsed(seconds: float) -> str:
+    ms = seconds * 1000
+    return f"{ms:.0f}ms" if ms < 1000 else f"{seconds:.2f}s"
+
+
+def _build_render_stats_text(provider: str, query_seconds: float, draw_seconds: float) -> str:
+    source = PROVIDER_CN_NAMES.get(provider.lower(), provider)
+    return (
+        f"数据来源: {source}\n"
+        f"查询延迟: {_format_elapsed(query_seconds)}\n"
+        f"绘图用时: {_format_elapsed(draw_seconds)}\n"
+    )
 
 
 async def _send_message(
@@ -152,12 +165,14 @@ async def _send_message(
         at = session.level in (SessionLevel.LEVEL2, SessionLevel.LEVEL3)
 
     response = UniMessage()
+
+    for image in images or []:
+        response.append(UniImage(raw=image))
+
     if at:
         response.append(At(flag="user", target=target))
     if message:
         response += message
-    for image in images or []:
-        response.append(UniImage(raw=image))
 
     if finish:
         await response.finish()
@@ -167,11 +182,11 @@ async def _send_message(
 
 def _build_maisong_info_message(song: MaiSong) -> tuple[str, list[bytes | BytesIO]]:
     """Reuseable builder for song info replies."""
-
-    song_cover = Path(config.static_resource_path) / "mai" / "cover" / f"{song.id}.png"
+    base_id = song.id - 100000 if song.id > 100000 else (song.id - 10000 if song.id > 10000 else song.id)
+    song_cover = Path(config.static_resource_path) / "mai" / "cover" / f"{base_id}.png"
 
     if not song_cover.exists():
-        dx_song_id = song.id + 10000  # DX 版封面
+        dx_song_id = base_id + 10000  # DX 版封面
         song_cover = Path(config.static_resource_path) / "mai" / "cover" / f"{dx_song_id}.png"
         if not song_cover.exists():
             logger.warning(f"未找到乐曲 {song.id} 的封面图片")
@@ -192,7 +207,7 @@ def _build_maisong_info_message(song: MaiSong) -> tuple[str, list[bytes | BytesI
             )
             response_difficulties_content.append(f"拟合定数: {fit_diffs}")
 
-        if SONG_TAGS_DATA_AVAILABLE:
+        if is_song_tags_available():
             song_tags_content = []
             tags_expert = get_songs_tags(song.title, "std", "expert")
             tags_master = get_songs_tags(song.title, "std", "master")
@@ -219,7 +234,7 @@ def _build_maisong_info_message(song: MaiSong) -> tuple[str, list[bytes | BytesI
             )
             response_difficulties_content.append(f"拟合定数(DX): {fit_diffs}")
 
-        if SONG_TAGS_DATA_AVAILABLE:
+        if is_song_tags_available():
             song_tags_content = []
             tags_expert = get_songs_tags(song.title, "dx", "expert")
             tags_master = get_songs_tags(song.title, "dx", "master")
@@ -245,7 +260,7 @@ def _build_maisong_info_message(song: MaiSong) -> tuple[str, list[bytes | BytesI
             )
         )
         + ("\n".join(response_difficulties_content)),
-        [song_cover.read_bytes()],
+        [song_cover.read_bytes()] if song_cover.exists() else [],
     )
 
 
@@ -271,7 +286,7 @@ def _build_chusong_info_message(song: ChuSong) -> tuple[str, list[bytes | BytesI
             version=CHU_VERSION_MAP.get(song.version, f"未知版本 ({song.version})"),
             diff_values=diff_values,
         ),
-        [song_cover.read_bytes()],
+        [song_cover.read_bytes()] if song_cover.exists() else [],
     )
 
 
@@ -562,7 +577,8 @@ alconna_update = on_alconna(
         Subcommand("songs", help_text=".update songs 更新乐曲信息数据库"),
         Subcommand("alias", help_text=".update alias 更新乐曲别名列表"),
         Subcommand("chart", help_text=".update chart 更新 music_chart.json 文件"),
-        meta=CommandMeta("[舞萌DX]更新乐曲信息或别名列表"),
+        Subcommand("tags", help_text=".update tags 更新谱面标签 combined_tags.json 文件"),
+        meta=CommandMeta("[舞萌DX]更新乐曲信息、别名、拟合定数或标签"),
     ),
     priority=10,
     block=True,
@@ -936,13 +952,15 @@ async def handle_help(event: Event):
         ".alias 管理乐曲别名（添加、查询、更新）\n"
         ".update songs 更新乐曲信息数据库\n"
         ".update alias 更新乐曲别名列表\n"
+        ".update chart 更新拟合定数文件\n"
+        ".update tags 更新谱面标签文件\n"
         ".trend [时间范围] [simple|detailed] 获取玩家的 DX Rating 趋势（默认 simple；detailed 显示新旧版本分数）\n"
-        f".成分分析 根据 B100 获取玩家成分分析 {'(当前不可用)' if not SONG_TAGS_DATA_AVAILABLE else ''}\n"
+        f".成分分析 根据 B100 获取玩家成分分析 {'(当前不可用)' if not is_song_tags_available() else ''}\n"
         ".今日舞萌 获取今日出勤运势\n"
         ".舞萌状态 检测服务器状态\n"
         ".netupdate [版本] 查询机台更新事件（更新包清单）\n"
         ".netupdate download [版本] 下载全部机台更新包（管理员）\n"
-        f".推分推荐 生成随机推分曲目 {'(当前不可用)' if not SONG_TAGS_DATA_AVAILABLE else ''}\n"
+        f".推分推荐 生成随机推分曲目 {'(当前不可用)' if not is_song_tags_available() else ''}\n"
         f".import [divingfish] <qr_code> 导入游玩次数或同步到水鱼 {'当前不可用' if not config.enable_arcade_provider else ''}\n"
         f"{'.ticket <qr_code> 发送六倍票\n' if config.enable_arcade_write else ''}"
         f"{'.logout <qr_code> 尝试强制登出\n' if config.enable_arcade_write else ''}"
@@ -2151,16 +2169,29 @@ async def handle_mai_b50(
     params = await provider.resolve_params(db_session, user_id)
 
     logger.debug(f"[{user_id}] 2/4 发起 API 请求玩家信息...")
+    query_start = perf_counter()
     player_info = await provider.fetch_player_info(params)
 
     logger.debug(f"[{user_id}] 3/4 发起 API 请求玩家 Best50...")
     player_b50 = await provider.fetch_player_b50(params)
+    query_elapsed = perf_counter() - query_start
     player_b50 = await attach_play_counts(player_b50, db_session, user_id)
 
     logger.debug(f"[{user_id}] 4/4 渲染玩家数据...")
-    pic = await renderer.render_mai_player_best50(player_b50, player_info)
+    draw_start = perf_counter()
+    # 成分分析直接用这 50 张谱统计，不额外请求全量成绩；需要 B100 口径时用 .analysis
+    analysis = get_player_strength(player_b50.standard + player_b50.dx) if is_song_tags_available() else None
+    pic = await renderer.render_mai_player_best50(
+        player_b50, player_info, provider=provider.provider, analysis=analysis
+    )
+    draw_elapsed = perf_counter() - draw_start
 
-    await _send_message(user_id, "", images=[pic], finish=True)
+    await _send_message(
+        user_id,
+        _build_render_stats_text(provider.provider, query_elapsed, draw_elapsed),
+        images=[pic],
+        finish=True,
+    )
 
 
 @alconna_ap50.handle()
@@ -2179,17 +2210,26 @@ async def handle_mai_ap50(
     params = await provider.resolve_params(db_session, user_id, require_full_scores=True)
 
     logger.debug(f"[{user_id}] 2/4 发起 API 请求玩家信息...")
+    query_start = perf_counter()
     player_info = await provider.fetch_player_info(params)
 
     logger.debug(f"[{user_id}] 3/4 发起 API 请求玩家 AP 50...")
     player_scores = await provider.fetch_player_scores(params)
+    query_elapsed = perf_counter() - query_start
     player_ap50 = compute_ap50_from_scores(player_scores, songs_map)
     player_ap50 = await attach_play_counts(player_ap50, db_session, user_id)
 
     logger.debug(f"[{user_id}] 4/4 渲染玩家数据...")
-    pic = await renderer.render_mai_player_best50(player_ap50, player_info)
+    draw_start = perf_counter()
+    pic = await renderer.render_mai_player_best50(player_ap50, player_info, provider=provider.provider)
+    draw_elapsed = perf_counter() - draw_start
 
-    await _send_message(user_id, "", images=[pic], finish=True)
+    await _send_message(
+        user_id,
+        _build_render_stats_text(provider.provider, query_elapsed, draw_elapsed),
+        images=[pic],
+        finish=True,
+    )
 
 
 @alconna_r50.handle()
@@ -2228,15 +2268,27 @@ async def handle_mai_r50(
         return
     logger.debug(f"[{user_id}] 2/4 发起 API 请求玩家信息...")
     params = score_provider.ParamsType(friend_code=friend_code)
+    query_start = perf_counter()
     player_info = await score_provider.fetch_player_info(params)
 
     logger.debug(f"[{user_id}] 3/4 发起 API 请求玩家 Recent 50...")
     player_r50 = await score_provider.fetch_player_r50(friend_code)
+    query_elapsed = perf_counter() - query_start
+    player_r50 = await attach_play_counts(player_r50, db_session, user_id)
 
     logger.debug(f"[{user_id}] 4/4 渲染玩家数据...")
-    pic = await renderer.render_mai_player_scores(player_r50, player_info, title="Recent 50")
+    draw_start = perf_counter()
+    pic = await renderer.render_mai_player_scores(
+        player_r50, player_info, title="RECENT 50", provider=score_provider.provider
+    )
+    draw_elapsed = perf_counter() - draw_start
 
-    await _send_message(user_id, "", images=[pic], finish=True)
+    await _send_message(
+        user_id,
+        _build_render_stats_text(score_provider.provider, query_elapsed, draw_elapsed),
+        images=[pic],
+        finish=True,
+    )
 
 
 @alconna_pc50.handle()
@@ -2259,17 +2311,26 @@ async def handle_pc50(
     params = await provider.resolve_params(db_session, user_id, require_full_scores=True)
 
     logger.debug(f"[{user_id}] 2/4 发起 API 请求玩家信息...")
+    query_start = perf_counter()
     player_info = await provider.fetch_player_info(params)
 
     logger.debug(f"[{user_id}] 3/4 发起 API 请求玩家所有成绩...")
     player_scores = await provider.fetch_player_scores(params)
+    query_elapsed = perf_counter() - query_start
     player_scores = await attach_play_counts(player_scores, db_session, user_id)
     player_pc50 = compute_pc50_from_scores(player_scores, songs_map)
 
     logger.debug(f"[{user_id}] 4/4 渲染玩家数据...")
-    pic = await renderer.render_mai_player_best50(player_pc50, player_info)
+    draw_start = perf_counter()
+    pic = await renderer.render_mai_player_best50(player_pc50, player_info, provider=provider.provider)
+    draw_elapsed = perf_counter() - draw_start
 
-    await _send_message(user_id, "", images=[pic], finish=True)
+    await _send_message(
+        user_id,
+        _build_render_stats_text(provider.provider, query_elapsed, draw_elapsed),
+        images=[pic],
+        finish=True,
+    )
 
 
 @alconna_n50.handle()
@@ -2288,10 +2349,12 @@ async def handle_n50(
     params = await provider.resolve_params(db_session, user_id, require_full_scores=True)
 
     logger.debug(f"[{user_id}] 2/5 发起 API 请求玩家信息...")
+    query_start = perf_counter()
     player_info = await provider.fetch_player_info(params)
 
     logger.debug(f"[{user_id}] 3/5 发起 API 请求玩家所有成绩")
     player_scores = await provider.fetch_player_scores(params)
+    query_elapsed = perf_counter() - query_start
     player_scores = await attach_play_counts(player_scores, db_session, user_id)
 
     logger.debug(f"[{user_id}] 4/5 计算 N50...")
@@ -2299,9 +2362,28 @@ async def handle_n50(
     player_info.rating = player_n50.rating
 
     logger.debug(f"[{user_id}] 5/5 渲染玩家数据...")
-    pic = await renderer.render_mai_player_best50(player_n50, player_info, calc_song_level_value=False)
+    draw_start = perf_counter()
+    pic = await renderer.render_mai_player_best50(
+        player_n50, player_info, calc_song_level_value=False, provider=provider.provider
+    )
+    draw_elapsed = perf_counter() - draw_start
 
-    await _send_message(user_id, "", images=[pic], finish=True)
+    await _send_message(
+        user_id,
+        _build_render_stats_text(provider.provider, query_elapsed, draw_elapsed),
+        images=[pic],
+        finish=True,
+    )
+
+
+def _infer_mai_song_type(song: MaiSong, raw_query: str) -> SongType:
+    if (raw_query.isdigit() and int(raw_query) >= 100000) or (
+        song.difficulties.utage and not song.difficulties.dx and not song.difficulties.standard
+    ):
+        return SongType.UTAGE
+    if raw_query.isdigit():
+        return SongType.DX if (int(raw_query) > 10000 or not song.difficulties.standard) else SongType.STANDARD
+    return SongType.DX if song.difficulties.dx else SongType.STANDARD
 
 
 @alconna_minfo.handle()
@@ -2317,20 +2399,58 @@ async def handle_minfo(
     if not name.available:
         await _send_message(user_id, "请输入有效的乐曲ID/名称/别名！", finish=True)
 
-    raw_query = name.result.extract_plain_text()
+    raw_query = name.result.extract_plain_text().strip()
     logger.info(f"[{user_id}] 查询乐曲信息, 查询内容: {raw_query}")
 
-    logger.debug(f"[{user_id}] 1/2 通过乐曲ID/别名查询乐曲信息...")
+    query_start = perf_counter()
     try:
         song = await get_maisong_by_id_or_alias(db_session, raw_query)
     except ValueError as e:
         await _send_message(user_id, str(e), finish=True)
         return
 
-    logger.debug(f"[{user_id}] 2/2 构建乐曲信息模板...")
-    message, images = _build_maisong_info_message(song)
+    aliases = await MaiSongAliasORM.get_aliases(db_session, song.id)
+    song_type = _infer_mai_song_type(song, raw_query)
+    scores: Optional[list] = None
+    source_name = "本地曲库"
+    provider_key: Optional[str] = None
 
-    await _send_message(user_id, message, images, finish=True)
+    try:
+        provider = await auto_get_score_provider(user_id, db_session)
+        params = await provider.resolve_params(db_session, user_id)
+        fetched = await provider.fetch_player_song_scores(params, song.id, song_type)
+        if not fetched and not raw_query.isdigit() and song_type == SongType.DX and song.difficulties.standard:
+            std_fetched = await provider.fetch_player_song_scores(params, song.id, SongType.STANDARD)
+            if std_fetched:
+                song_type = SongType.STANDARD
+                fetched = std_fetched
+        if fetched:
+            scores = await attach_play_counts(fetched, db_session, user_id)
+            provider_key = provider.provider
+            source_name = provider.provider
+    except PlayerNotBoundError:
+        pass
+    except Exception as exc:
+        logger.debug(f"[{user_id}] minfo 附带单曲成绩查询跳过: {exc}")
+
+    query_elapsed = perf_counter() - query_start
+
+    draw_start = perf_counter()
+    pic = await renderer.render_mai_player_song_info(
+        song,
+        scores,
+        song_type=song_type.value,  # type: ignore[arg-type]
+        aliases=aliases,
+        provider=provider_key,
+    )
+    draw_elapsed = perf_counter() - draw_start
+
+    await _send_message(
+        user_id,
+        _build_render_stats_text(source_name, query_elapsed, draw_elapsed),
+        images=[pic],
+        finish=True,
+    )
 
 
 @alconna_random.handle()
@@ -2418,6 +2538,7 @@ async def handle_random(
         return
 
     song = random.choice(filtered_songs)
+    await renderer._ensure_cover(song.id)
     message, images = _build_maisong_info_message(song)
 
     await _send_message(user_id, message, images, finish=True)
@@ -2534,9 +2655,10 @@ async def handle_score(
     if not name.available:
         await _send_message(user_id, "请输入有效的乐曲ID/名称/别名！", finish=True)
 
-    raw_query = name.result.extract_plain_text()
+    raw_query = name.result.extract_plain_text().strip()
     logger.info(f"[{user_id}] 查询单曲游玩情况, 查询内容: {raw_query}")
 
+    query_start = perf_counter()
     logger.debug(f"[{user_id}] 1/5 通过乐曲ID/别名查询乐曲信息...")
     try:
         song = await get_maisong_by_id_or_alias(db_session, raw_query)
@@ -2544,36 +2666,41 @@ async def handle_score(
         await _send_message(user_id, str(e), finish=True)
         return
 
-    logger.debug(f"[{user_id}] 2/5 推断获取的是 DX 铺面还是标准铺面")
-    if raw_query.isdigit():
-        if int(raw_query) > 10000 or not song.difficulties.standard:
-            is_dx = True
-        else:
-            is_dx = False
-    else:
-        is_dx = len(song.difficulties.dx) > 0
-    logger.debug(f"[{user_id}] 2/5 推断为 {'DX' if is_dx else '标准'} 铺面")
+    aliases = await MaiSongAliasORM.get_aliases(db_session, song.id)
+    song_type = _infer_mai_song_type(song, raw_query)
+    logger.debug(f"[{user_id}] 2/5 推断为 {song_type.value} 铺面")
 
     logger.debug(f"[{user_id}] 3/5 获得用户鉴权凭证...")
     provider = await auto_get_score_provider(user_id, db_session)
     params = await provider.resolve_params(db_session, user_id)
 
     logger.debug(f"[{user_id}] 4/5 发起 API 请求玩家信息...")
-    scores = await provider.fetch_player_song_scores(
-        params,
-        song.id,
-        SongType.DX if is_dx else SongType.STANDARD,
-    )
+    scores = await provider.fetch_player_song_scores(params, song.id, song_type)
+    if not scores and not raw_query.isdigit() and song_type == SongType.DX and song.difficulties.standard:
+        std_scores = await provider.fetch_player_song_scores(params, song.id, SongType.STANDARD)
+        if std_scores:
+            song_type = SongType.STANDARD
+            scores = std_scores
     scores = await attach_play_counts(scores, db_session, user_id)
-
-    if not scores:
-        await _send_message(user_id, f"未找到乐曲 '{song.title}' 的游玩记录喵~不如先去挑战一下吧~", finish=True)
-        return
+    query_elapsed = perf_counter() - query_start
 
     logger.debug(f"[{user_id}] 5/5 渲染玩家数据...")
-    pic = await renderer.render_mai_player_song_info(song, scores)
+    draw_start = perf_counter()
+    pic = await renderer.render_mai_player_song_info(
+        song,
+        scores,
+        song_type=song_type.value,  # type: ignore[arg-type]
+        aliases=aliases,
+        provider=provider.provider,
+    )
+    draw_elapsed = perf_counter() - draw_start
 
-    await _send_message(user_id, "", images=[pic], finish=True)
+    await _send_message(
+        user_id,
+        _build_render_stats_text(provider.provider, query_elapsed, draw_elapsed),
+        images=[pic],
+        finish=True,
+    )
 
 
 @alconna_scorelist.handle()
@@ -2651,10 +2778,12 @@ async def handle_scorelist(
     params = await provider.resolve_params(db_session, user_id, require_full_scores=True)
 
     logger.debug(f"[{user_id}] 2/4 发起 API 请求玩家信息...")
+    query_start = perf_counter()
     player_info = await provider.fetch_player_info(params)
 
     logger.debug(f"[{user_id}] 3/4 发起 API 请求玩家全部成绩...")
     all_scores = await provider.fetch_player_scores(params)
+    query_elapsed = perf_counter() - query_start
     scores = filter_scores(
         all_scores,
         songs_map,
@@ -2684,9 +2813,16 @@ async def handle_scorelist(
     title = f"{title} - 第 {page}/{total_pages} 页"
 
     logger.debug(f"[{user_id}] 4/4 渲染玩家数据...")
-    pic = await renderer.render_mai_player_scores(page_scores, player_info, title)
+    draw_start = perf_counter()
+    pic = await renderer.render_mai_player_scores(page_scores, player_info, title, provider=provider.provider)
+    draw_elapsed = perf_counter() - draw_start
 
-    await _send_message(user_id, "", images=[pic], finish=True)
+    await _send_message(
+        user_id,
+        _build_render_stats_text(provider.provider, query_elapsed, draw_elapsed),
+        images=[pic],
+        finish=True,
+    )
 
 
 @alconna_mai.assign("help")
@@ -2931,13 +3067,31 @@ async def handle_update_aliases(
 
 
 @alconna_update.assign("chart")
+@catch_exception()
 async def handle_update_chart(event: Event):
+    if event.get_user_id() not in get_driver().config.superusers:
+        await _send_message(event.get_user_id(), "更新拟合定数需要管理员权限哦", finish=True)
+
     await update_local_chart_file()
 
     await _send_message(event.get_user_id(), "music_chart.json 文件已更新完成⭐", finish=True)
 
 
+@alconna_update.assign("tags")
+@catch_exception()
+async def handle_update_tags(event: Event):
+    if event.get_user_id() not in get_driver().config.superusers:
+        await _send_message(event.get_user_id(), "更新谱面标签需要管理员权限哦", finish=True)
+
+    count = await update_local_tags_file()
+
+    await _send_message(
+        event.get_user_id(), f"combined_tags.json 文件已更新完成（共 {count} 条谱面标签关联）⭐", finish=True
+    )
+
+
 @alconna_update.assign("$main")
+@catch_exception()
 async def handle_update_main(event: Event, db_session: async_scoped_session):
     user_id = event.get_user_id()
     nb_config = get_driver().config
@@ -2947,18 +3101,27 @@ async def handle_update_main(event: Event, db_session: async_scoped_session):
 
     logger.info(f"[{event.get_user_id()}] 未提供 update 参数，默认执行全量更新")
 
-    logger.debug(f"[{event.get_user_id()}] 1/3 更新 music_chart.json 文件")
+    logger.debug(f"[{event.get_user_id()}] 1/4 更新 music_chart.json 文件")
     await update_local_chart_file()
-    logger.debug(f"[{event.get_user_id()}] 2/3 更新乐曲数据库")
+    logger.debug(f"[{event.get_user_id()}] 2/4 更新乐曲数据库")
     mai_updated_count = await update_maimai_song_database(db_session)
     chu_updated_count = await update_chu_song_database(db_session)
     updated_count = mai_updated_count + chu_updated_count
-    logger.debug(f"[{event.get_user_id()}] 3/3 更新数据库中的乐曲别名列表")
+    logger.debug(f"[{event.get_user_id()}] 3/4 更新数据库中的乐曲别名列表")
     await update_song_alias_list(db_session)
+    logger.debug(f"[{event.get_user_id()}] 4/4 更新谱面标签 combined_tags.json 文件")
+    tags_note = ""
+    try:
+        tags_count = await update_local_tags_file()
+        tags_note = f"，谱面标签 {tags_count} 条"
+    except Exception as exc:
+        logger.warning(f"[{event.get_user_id()}] 更新谱面标签失败，跳过: {exc}")
 
-    logger.info(f"[{event.get_user_id()}] 全量更新完成，共更新 {updated_count} 首乐曲")
+    logger.info(f"[{event.get_user_id()}] 全量更新完成，共更新 {updated_count} 首乐曲{tags_note}")
 
-    await _send_message(event.get_user_id(), f"全量更新已完成，共更新 {updated_count} 首乐曲 ⭐", finish=True)
+    await _send_message(
+        event.get_user_id(), f"全量更新已完成，共更新 {updated_count} 首乐曲{tags_note} ⭐", finish=True
+    )
 
 
 @alconna_fortune.handle()
@@ -2987,8 +3150,8 @@ async def handle_analysis(
 ):
     user_id = event.get_user_id()
 
-    if not SONG_TAGS_DATA_AVAILABLE:
-        await _send_message(user_id, "管理员未配置乐曲标签，无法使用此功能喵", finish=True)
+    if not is_song_tags_available():
+        await _send_message(user_id, "管理员未配置乐曲标签，可使用 `.update tags` 拉取喵", finish=True)
         return
 
     provider = await auto_get_score_provider(user_id, db_session)
@@ -2998,19 +3161,28 @@ async def handle_analysis(
     logger.debug(f"[{user_id}] 1/4 获得用户鉴权凭证...")
     params = await provider.resolve_params(db_session, user_id, require_full_scores=True)
 
-    logger.debug(f"[{user_id}] 2/4 发起 API 请求玩家所有成绩")
+    logger.debug(f"[{user_id}] 2/4 发起 API 请求玩家信息与所有成绩")
+    query_start = perf_counter()
+    player_info = await provider.fetch_player_info(params)
     player_scores = await provider.fetch_player_scores(params)
+    query_elapsed = perf_counter() - query_start
 
     logger.debug(f"[{user_id}] 3/4 计算玩家成分")
     player_scores.sort(key=lambda x: x.dx_rating, reverse=True)
-    player_scores = player_scores[:100]
-    player_strength = get_player_strength(player_scores)
+    top_scores = player_scores[:100]
+    player_strength = get_player_strength(top_scores)
 
     logger.debug(f"[{user_id}] 4/4 渲染玩家数据...")
-    pic = draw_player_strength_analysis(player_strength)
-    byte = image_to_bytes(pic)
+    draw_start = perf_counter()
+    pic = await renderer.render_mai_analysis(player_info, player_strength, top_scores, provider=provider.provider)
+    draw_elapsed = perf_counter() - draw_start
 
-    await _send_message(user_id, "", images=[byte], finish=True)
+    await _send_message(
+        user_id,
+        _build_render_stats_text(provider.provider, query_elapsed, draw_elapsed),
+        images=[pic],
+        finish=True,
+    )
 
 
 @alconna_trend.handle()
@@ -3075,30 +3247,24 @@ async def handle_trend(
         await _send_message(user_id, "无法获取好友码，请确认已绑定或查分器可用。", finish=True)
         return
 
-    logger.debug(f"[{user_id}] 2/4 发起 API 请求玩家 Trend 趋势")
-
+    logger.debug(f"[{user_id}] 2/4 发起 API 请求玩家信息与全部版本的 Rating 趋势")
+    query_start = perf_counter()
+    player_info = await score_provider.fetch_player_info(score_provider.ParamsType(friend_code=friend_code))
     trends = await score_provider.fetch_player_trend(friend_code)
+    query_elapsed = perf_counter() - query_start
 
+    logger.debug(f"[{user_id}] 3/4 合并趋势数据")
+    points = parse_rating_trend(trends)
     if range_days is not None:
         logger.debug(f"[{user_id}] 3/4 按时间窗口过滤 Trend 数据: {range_desc}")
-        dated_trends: list[tuple[datetime, LXNSRatingTrend]] = []
-        for trend in trends:
-            date_text = str(trend.get("date", ""))
-            try:
-                trend_date = datetime.fromisoformat(date_text.replace("Z", "+00:00"))
-            except ValueError:
-                continue
-            dated_trends.append((trend_date, trend))
-
-        if not dated_trends:
+        if not points:
             await _send_message(user_id, "趋势数据时间格式异常，暂时无法按时间范围筛选", finish=True)
             return
 
-        latest_date = max(item[0] for item in dated_trends)
-        start_date = latest_date - timedelta(days=range_days - 1)
-        trends = [item[1] for item in dated_trends if item[0] >= start_date]
+        start_date = points[-1].day - timedelta(days=range_days - 1)
+        points = [point for point in points if point.day >= start_date]
 
-    if len(trends) < 5:
+    if len(points) < 5:
         await _send_message(
             user_id,
             (
@@ -3111,10 +3277,18 @@ async def handle_trend(
         return
 
     logger.debug(f"[{user_id}] 4/4 渲染玩家数据...")
-    pic = draw_player_rating_trend(trends, show_standard_dx=(render_mode == "detailed"))
-    byte = image_to_bytes(pic)
+    draw_start = perf_counter()
+    pic = await renderer.render_mai_rating_trend(
+        points, player_info, detailed=(render_mode == "detailed"), provider=score_provider.provider
+    )
+    draw_elapsed = perf_counter() - draw_start
 
-    await _send_message(user_id, "", images=[byte], finish=True)
+    await _send_message(
+        user_id,
+        _build_render_stats_text(score_provider.provider, query_elapsed, draw_elapsed),
+        images=[pic],
+        finish=True,
+    )
 
 
 @alconna_recommend.handle()
@@ -3131,22 +3305,33 @@ async def handle_recommend(
     logger.debug(f"[{user_id}] 1/4 获得用户鉴权凭证...")
     params = await provider.resolve_params(db_session, user_id, require_full_scores=True)
 
-    logger.debug(f"[{user_id}] 2/4 发起 API 请求玩家所有成绩")
+    logger.debug(f"[{user_id}] 2/4 发起 API 请求玩家信息与所有成绩")
+    query_start = perf_counter()
+    player_info = await provider.fetch_player_info(params)
     player_scores = await provider.fetch_player_scores(params)
+    query_elapsed = perf_counter() - query_start
 
     logger.debug(f"[{user_id}] 3/4 计算推分推荐...")
     st = perf_counter()
     player_scores.sort(key=lambda x: x.dx_rating, reverse=True)
-    min_dx_score = player_scores[:50][-1].dx_rating
-    recommend_songs = get_player_raise_score_songs(player_scores, round(min_dx_score))
+    min_dx_score = round(player_scores[:50][-1].dx_rating)
+    recommend_songs = get_player_raise_score_songs(player_scores, min_dx_score)
     et = perf_counter()
     logger.debug(f"[{user_id}] 3/4 计算推分推荐用时 {(et - st):.3f}s")
 
     logger.debug(f"[{user_id}] 4/4 渲染玩家数据...")
-    pic = DrawScores().draw_rise(recommend_songs, round(min_dx_score))
-    byte = image_to_bytes(pic)
+    draw_start = perf_counter()
+    pic = await renderer.render_mai_recommend(
+        recommend_songs, player_info, min_dx_rating=min_dx_score, provider=provider.provider
+    )
+    draw_elapsed = perf_counter() - draw_start
 
-    await _send_message(user_id, "", images=[byte], finish=True)
+    await _send_message(
+        user_id,
+        _build_render_stats_text(provider.provider, query_elapsed, draw_elapsed),
+        images=[pic],
+        finish=True,
+    )
 
 
 @alconna_maistatus.handle()
@@ -3231,7 +3416,7 @@ async def handle_rikka(db_session: async_scoped_session, event: Event):
         f"Bot 乐曲数量: {total_songs_count}\n"
         f"机台源支持: {'已启用' if config.enable_arcade_provider else '未启用'}\n"
         f"机台写入支持: {'已启用' if config.enable_arcade_write else '未启用'}\n"
-        f"标签数据: {'已启用' if SONG_TAGS_DATA_AVAILABLE else '未启用'}\n"
+        f"标签数据: {'已启用' if is_song_tags_available() else '未启用'}\n"
         f"状态页支持: {'已启用' if config.maistatus_url else '未启用'}\n"
         f"插件地址: https://github.com/Moemu/Nonebot-Plugin-Rikka"
     )
@@ -3298,13 +3483,22 @@ async def handle_chu_b30(
     params = await _get_chu_params(db_session, user_id)
 
     logger.debug(f"[{user_id}] 2/3 发起 API 请求玩家 Best 30...")
+    query_start = perf_counter()
     player_info = await score_provider.fetch_player_info(params)
     bests = await score_provider.fetch_player_bests(params)
+    query_elapsed = perf_counter() - query_start
 
     logger.debug(f"[{user_id}] 3/3 渲染玩家数据...")
+    draw_start = perf_counter()
     pic = await chu_renderer.render_chu_bests(player_info, bests)
+    draw_elapsed = perf_counter() - draw_start
 
-    await _send_message(user_id, "", images=[pic], finish=True)
+    await _send_message(
+        user_id,
+        _build_render_stats_text("lxns", query_elapsed, draw_elapsed),
+        images=[pic],
+        finish=True,
+    )
 
 
 @alconna_chu.assign("r50")
@@ -3319,17 +3513,26 @@ async def handle_chu_r50(
     logger.info(f"[{user_id}] [中二节奏] 获取玩家 Recent 50")
     params = await _get_chu_params(db_session, user_id)
 
+    query_start = perf_counter()
     player_info = await score_provider.fetch_player_info(params)
     recents = await score_provider.fetch_player_recents(params)
+    query_elapsed = perf_counter() - query_start
 
     if not recents:
         await _send_message(user_id, "暂无最近游玩记录", finish=True)
         return
 
     logger.debug(f"[{user_id}] 渲染玩家数据...")
-    pic = await chu_renderer.render_chu_player_scores(recents, player_info, title="Recent 50 列表")
+    draw_start = perf_counter()
+    pic = await chu_renderer.render_chu_player_scores(recents, player_info, title="RECENT 50")
+    draw_elapsed = perf_counter() - draw_start
 
-    await _send_message(user_id, "", images=[pic], finish=True)
+    await _send_message(
+        user_id,
+        _build_render_stats_text("lxns", query_elapsed, draw_elapsed),
+        images=[pic],
+        finish=True,
+    )
 
 
 @alconna_chu.assign("ap50")
@@ -3344,8 +3547,10 @@ async def handle_chu_ap30(
     logger.info(f"[{user_id}] [中二节奏] 获取玩家 AP 50")
     params = await _get_chu_params(db_session, user_id)
 
+    query_start = perf_counter()
     player_info = await score_provider.fetch_player_info(params)
     bests = await score_provider.fetch_player_bests(params)
+    query_elapsed = perf_counter() - query_start
 
     from .score.chunithm._schema import ChuFullComboType
 
@@ -3357,9 +3562,16 @@ async def handle_chu_ap30(
     ap_scores.sort(key=lambda x: x.rating, reverse=True)
 
     logger.debug(f"[{user_id}] 渲染玩家数据...")
+    draw_start = perf_counter()
     pic = await chu_renderer.render_chu_player_scores(ap_scores, player_info, title="AP 50 列表")
+    draw_elapsed = perf_counter() - draw_start
 
-    await _send_message(user_id, "", images=[pic], finish=True)
+    await _send_message(
+        user_id,
+        _build_render_stats_text("lxns", query_elapsed, draw_elapsed),
+        images=[pic],
+        finish=True,
+    )
 
 
 @alconna_chu.assign("minfo")
@@ -3368,6 +3580,7 @@ async def handle_chu_minfo(
     event: Event,
     db_session: async_scoped_session,
     name: Match[UniMessage] = AlconnaMatch("name"),
+    score_provider: LXNSChuScoreProvider = Depends(get_lxns_chu_provider),
 ):
     user_id = event.get_user_id()
 
@@ -3377,14 +3590,48 @@ async def handle_chu_minfo(
     raw_query = name.result.extract_plain_text().strip()
     logger.info(f"[{user_id}] [中二节奏] 查询乐曲信息, 查询内容: {raw_query}")
 
+    query_start = perf_counter()
     try:
         song = await get_chusong_by_id_or_alias(db_session, raw_query)
     except ValueError as e:
         await _send_message(user_id, str(e), finish=True)
         return
 
-    message, images = _build_chusong_info_message(song)
-    await _send_message(user_id, message, images, finish=True)
+    aliases = await ChuSongAliasORM.get_aliases(db_session, song.id)
+    scores: Optional[list[PlayerChuScore]] = None
+    source_name = "本地曲库"
+    provider_key: Optional[str] = None
+
+    try:
+        bind_info = await UserBindInfoORM.get_user_bind_info(db_session, user_id)
+        if bind_info and bind_info.lxns_api_key:
+            params = await _get_chu_params(db_session, user_id, lxns_bind_required=True)
+            all_scores = await score_provider.fetch_player_scores(params)
+            matched = [s for s in all_scores if s.song_id == song.id]
+            if matched:
+                scores = matched
+                provider_key = "lxns"
+                source_name = "lxns"
+    except Exception as exc:
+        logger.debug(f"[{user_id}] chu minfo 附带单曲成绩查询跳过: {exc}")
+
+    query_elapsed = perf_counter() - query_start
+
+    draw_start = perf_counter()
+    pic = await chu_renderer.render_chu_player_song_info(
+        song,
+        scores,
+        aliases=aliases,
+        provider=provider_key,
+    )
+    draw_elapsed = perf_counter() - draw_start
+
+    await _send_message(
+        user_id,
+        _build_render_stats_text(source_name, query_elapsed, draw_elapsed),
+        images=[pic],
+        finish=True,
+    )
 
 
 @alconna_chu.assign("random")
@@ -3426,15 +3673,18 @@ async def handle_chu_score(
     if not name.available:
         await _send_message(user_id, "请输入有效的乐曲ID/名称/别名！", finish=True)
 
-    raw_query = name.result.extract_plain_text()
+    raw_query = name.result.extract_plain_text().strip()
     logger.info(f"[{user_id}] 查询单曲游玩情况, 查询内容: {raw_query}")
 
+    query_start = perf_counter()
     logger.debug(f"[{user_id}] 1/4 通过乐曲ID/别名查询乐曲信息...")
     try:
         song = await get_chusong_by_id_or_alias(db_session, raw_query)
     except ValueError as e:
         await _send_message(user_id, str(e), finish=True)
         return
+
+    aliases = await ChuSongAliasORM.get_aliases(db_session, song.id)
 
     logger.debug(f"[{user_id}] 2/4 获得用户鉴权凭证...")
     params = await _get_chu_params(db_session, user_id, lxns_bind_required=True)
@@ -3443,15 +3693,24 @@ async def handle_chu_score(
     logger.debug(f"[{user_id}] 3/4 发起 API 请求玩家信息...")
     scores = await score_provider.fetch_player_scores(params)
     scores = [s for s in scores if s.song_id == song.id]
-
-    if not scores:
-        await _send_message(user_id, f"未找到乐曲 '{song.title}' 的游玩记录喵~不如先去挑战一下吧~", finish=True)
-        return
+    query_elapsed = perf_counter() - query_start
 
     logger.debug(f"[{user_id}] 4/4 渲染玩家数据...")
-    pic = await chu_renderer.render_chu_player_song_info(song, scores)
+    draw_start = perf_counter()
+    pic = await chu_renderer.render_chu_player_song_info(
+        song,
+        scores,
+        aliases=aliases,
+        provider="lxns",
+    )
+    draw_elapsed = perf_counter() - draw_start
 
-    await _send_message(user_id, "", images=[pic], finish=True)
+    await _send_message(
+        user_id,
+        _build_render_stats_text("lxns", query_elapsed, draw_elapsed),
+        images=[pic],
+        finish=True,
+    )
 
 
 @alconna_chu.assign("scorelist")
@@ -3533,10 +3792,12 @@ async def handle_chu_scorelist(
     logger.debug(f"[{user_id}] 1/4 鉴权参数: {params}")
 
     logger.debug(f"[{user_id}] 2/4 发起 API 请求玩家信息...")
+    query_start = perf_counter()
     player_info = await score_provider.fetch_player_info(params)
 
     logger.debug(f"[{user_id}] 3/4 发起 API 请求玩家全部成绩...")
     scores = await score_provider.fetch_player_scores(params, use_user_api=True)
+    query_elapsed = perf_counter() - query_start
 
     filtered_scores: list[PlayerChuScore] = []
 
@@ -3574,9 +3835,16 @@ async def handle_chu_scorelist(
     title = f"{title} - 第 {page}/{total_pages} 页"
 
     logger.debug(f"[{user_id}] 4/4 渲染玩家数据...")
+    draw_start = perf_counter()
     pic = await chu_renderer.render_chu_player_scores(page_scores, player_info, title)
+    draw_elapsed = perf_counter() - draw_start
 
-    await _send_message(user_id, "", images=[pic], finish=True)
+    await _send_message(
+        user_id,
+        _build_render_stats_text("lxns", query_elapsed, draw_elapsed),
+        images=[pic],
+        finish=True,
+    )
 
 
 # --- 店铺分布查询 handlers ---

@@ -1,149 +1,339 @@
-from typing import List
+"""舞萌 DX 单曲详情 + 游玩成绩合并卡片，交由 ``song.html.j2`` 渲染。"""
 
-from PIL import Image, ImageDraw
+from __future__ import annotations
 
-from ...models.song import MaiSong
+from typing import Any, Literal, Optional, Sequence
+
+from ...functions.song_tags import get_songs_tags, is_song_tags_available
+from ...models.song import (
+    BuddyNotes,
+    MaiSong,
+    SongDifficulty,
+    SongDifficultyUtage,
+    SongNotes,
+)
 from ...score.maimai import PlayerMaiScore
-from ..utils import DrawText, change_column_width, coloum_width, dx_score
-from ._config import (
-    COVER_DIR,
-    FCL,
-    FONT_MAIN,
-    FONT_NUM,
-    FSL,
-    GENRE_MAPPING,
-    PIC_DIR,
-    SCORE_RANK_L,
+from ..web import capture, format_footer_time, render_html
+from .b50 import CHART_KINDS, CREDIT, REPO
+from .theme import (
+    DIFFICULTY_KEYS,
+    FONTS,
+    Badge,
+    genre_badge,
+    score_badges,
+    song_cover_url,
+    version_name,
+)
+
+WIDTH = 1080
+SheetKind = Literal["dx", "standard", "utage"]
+
+
+def calc_dx_stars(dx: int) -> int:
+    """根据 DX 分数百分比计算星级 (0-5)。"""
+    if dx <= 85:
+        return 0
+    elif dx <= 90:
+        return 1
+    elif dx <= 93:
+        return 2
+    elif dx <= 95:
+        return 3
+    elif dx <= 97:
+        return 4
+    else:
+        return 5
+
+
+NOTE_COLUMNS: tuple[str, ...] = ("TOTAL", "TAP", "HOLD", "SLIDE", "TOUCH", "BREAK")
+
+RATING_THRESHOLDS: tuple[tuple[str, str, float, float], ...] = (
+    ("rank-sssp", "SSS+", 100.5, 0.224),
+    ("rank-sss", "SSS", 100.0, 0.216),
+    ("rank-ssp", "SS+", 99.5, 0.211),
+    ("rank-ss", "SS", 99.0, 0.208),
+    ("rank-sp", "S+", 98.0, 0.203),
+    ("rank-s", "S", 97.0, 0.200),
+)
+
+_TAG_DIFFS: tuple[tuple[int, Literal["expert", "master", "remaster"]], ...] = (
+    (2, "expert"),
+    (3, "master"),
+    (4, "remaster"),
 )
 
 
-def draw_music_info(song: MaiSong, scores: List[PlayerMaiScore]) -> Image.Image:
-    """
-    绘制单曲详情及成绩
+def _resolve_sheet_kind(
+    song: MaiSong,
+    scores: Optional[Sequence[PlayerMaiScore]],
+    song_type: Optional[SheetKind],
+) -> SheetKind:
+    if song_type is not None:
+        if song_type == "utage" and song.difficulties.utage:
+            return "utage"
+        if song_type == "dx" and song.difficulties.dx:
+            return "dx"
+        if song_type == "standard" and song.difficulties.standard:
+            return "standard"
+    if scores:
+        raw = scores[0].song_type.value
+        if raw == "utage" and song.difficulties.utage:
+            return "utage"
+        if raw == "dx" and song.difficulties.dx:
+            return "dx"
+        if raw == "standard" and song.difficulties.standard:
+            return "standard"
+    if song.difficulties.dx:
+        return "dx"
+    if song.difficulties.standard:
+        return "standard"
+    return "utage"
 
-    :param song: 乐曲信息
-    :param scores: 玩家在该乐曲上的成绩列表
-    :return: 绘制后的图片
-    """
-    im = Image.open(PIC_DIR / "info_bg.png").convert("RGBA")
-    dr = ImageDraw.Draw(im)
-    mr = DrawText(dr, FONT_MAIN)
-    tb = DrawText(dr, FONT_NUM)
-    default_color = (124, 130, 255, 255)
 
-    im.alpha_composite(Image.open(PIC_DIR / "logo.png").resize((249, 120)), (0, 34))
+def _format_notes(notes: SongNotes) -> list[str]:
+    return [
+        str(notes.total),
+        str(notes.tap) if notes.tap else "-",
+        str(notes.hold) if notes.hold else "-",
+        str(notes.slide) if notes.slide else "-",
+        str(notes.touch) if notes.touch else "-",
+        str(notes.break_) if notes.break_ else "-",
+    ]
 
-    # Cover
-    cover_path = COVER_DIR / f"{song.id}.png"
-    dx_cover_path = COVER_DIR / f"{song.id + 10000}.png"
-    if cover_path.exists():
-        cover = Image.open(cover_path).resize((300, 300))
-    elif dx_cover_path.exists():
-        cover = Image.open(dx_cover_path).resize((300, 300))
+
+def _clean_aliases(song_title: str, aliases: Sequence[str]) -> list[str]:
+    seen: dict[str, None] = {}
+    base = song_title.strip()
+    for item in aliases:
+        clean = item.strip()
+        if clean and clean != base:
+            seen[clean] = None
+    return list(seen)
+
+
+def _collect_tags(
+    song: MaiSong,
+    kind: SheetKind,
+    diffs: Sequence[SongDifficulty],
+    override: Optional[Sequence[tuple[str, str]]],
+) -> list[dict[str, str]]:
+    if override is not None:
+        return [{"diff_key": diff_key, "name": name} for diff_key, name in override]
+    if kind == "utage" or not is_song_tags_available():
+        return []
+    sheet: Literal["dx", "std"] = "dx" if kind == "dx" else "std"
+    seen: set[tuple[str, str]] = set()
+    items: list[dict[str, str]] = []
+    for idx, diff_key in _TAG_DIFFS:
+        if idx >= len(diffs):
+            continue
+        for tag in get_songs_tags(song.title, sheet, diff_key):
+            if (diff_key, tag) not in seen:
+                seen.add((diff_key, tag))
+                items.append({"diff_key": diff_key, "name": tag})
+    return items
+
+
+def _utage_views(
+    utage_list: Sequence[SongDifficultyUtage],
+    scores: Optional[Sequence[PlayerMaiScore]],
+) -> tuple[Optional[str], list[dict[str, Any]], list[tuple[str, str]], list[dict[str, Any]]]:
+    utage = utage_list[0]
+    subtitle = f"【{utage.kanji}】{utage.description}".strip() if utage.description else f"【{utage.kanji}】"
+    note_rows: list[dict[str, Any]] = []
+    if isinstance(utage.notes, BuddyNotes):
+        max_dx = (utage.notes.left.total + utage.notes.right.total) * 3
+        note_rows.append(
+            {
+                "diff_key": "utage",
+                "constant": f"{utage.kanji} · 1P",
+                "fit": "-",
+                "notes": _format_notes(utage.notes.left),
+            }
+        )
+        note_rows.append(
+            {
+                "diff_key": "utage",
+                "constant": f"{utage.kanji} · 2P",
+                "fit": "-",
+                "notes": _format_notes(utage.notes.right),
+            }
+        )
     else:
-        cover = Image.new("RGBA", (300, 300), (0, 0, 0, 0))
-    im.alpha_composite(cover, (100, 260))
+        max_dx = utage.notes.total * 3
+        note_rows.append(
+            {"diff_key": "utage", "constant": utage.kanji or "宴", "fit": "-", "notes": _format_notes(utage.notes)}
+        )
 
-    # Genre
-    genre_key = GENRE_MAPPING.get(song.genre, "maimai")
-    genre_path = PIC_DIR / f"info-{genre_key}.png"
-    if genre_path.exists():
-        im.alpha_composite(Image.open(genre_path), (100, 260))
+    score_rows: list[dict[str, Any]] = []
+    score_stats: list[tuple[str, str]] = []
+    if scores is not None:
+        score = scores[0] if scores else None
+        if score is not None:
+            stars = score.dx_star or (calc_dx_stars(int(score.dx_score / max_dx * 100)) if max_dx > 0 else 0)
+            score_rows.append(
+                {
+                    "diff_key": "utage",
+                    "played": True,
+                    "primary": f"{score.achievements:.4f}%",
+                    "badges": score_badges(score),
+                    "rating": None,
+                    "dx_score": f"{score.dx_score}/{max_dx}" if max_dx else str(score.dx_score),
+                    "stars": min(stars, 5),
+                    "play_count": score.play_count,
+                    "has_pc_col": bool(score.play_count),
+                }
+            )
+            score_stats = [("PLAYED", "1/1")]
+        else:
+            score_rows.append({"diff_key": "utage", "played": False})
+            score_stats = [("PLAYED", "0/1")]
 
-    # Version
-    version_path = PIC_DIR / f"{song.version}.png"
-    if version_path.exists():
-        im.alpha_composite(Image.open(version_path).resize((183, 90)), (295, 205))
+    return subtitle, score_rows, score_stats, note_rows
 
-    # Type (DX/Standard)
-    song_type = scores[0].song_type.value if scores else "dx"
-    type_path = PIC_DIR / f"{song_type.upper()}.png"
-    if type_path.exists():
-        im.alpha_composite(Image.open(type_path).resize((55, 20)), (350, 560))
 
-    # Artist & Title
-    artist = song.artist
-    if coloum_width(artist) > 58:
-        artist = change_column_width(artist, 57) + "..."
-    mr.draw(255, 595, 12, artist, default_color, "mm")
+def build_mai_song_html(
+    song: MaiSong,
+    scores: Optional[Sequence[PlayerMaiScore]] = None,
+    *,
+    song_type: Optional[SheetKind] = None,
+    aliases: Sequence[str] = (),
+    tags: Optional[Sequence[tuple[str, str]]] = None,
+    provider: Optional[str] = None,
+    sync_date: Optional[str] = None,
+    timestamp: Optional[str] = None,
+) -> str:
+    """把舞萌单曲详情与（可选的）玩家单曲成绩整理为完整 HTML。"""
+    kind = _resolve_sheet_kind(song, scores, song_type)
+    kind_label, kind_style = CHART_KINDS.get(kind, ("SD", "chart-sd"))
 
-    title = song.title
-    if coloum_width(title) > 38:
-        title = change_column_width(title, 37) + "..."
-    mr.draw(255, 622, 18, title, default_color, "mm")
+    header_badges: list[Badge] = [(kind_style, kind_label), genre_badge(song.genre)]
+    if song.map:
+        header_badges.append(("meta-neutral", song.map))
+    if song.locked:
+        header_badges.append(("meta-lock", "需解锁"))
 
-    tb.draw(160, 720, 22, f"{song.id}", default_color, "mm")
-    tb.draw(380, 720, 22, f"{song.bpm}", default_color, "mm")
+    subtitle: Optional[str] = None
+    has_fit = False
+    threshold_rows: list[dict[str, Any]] = []
+    tag_items: list[dict[str, str]] = []
 
-    # Difficulties
-    if song_type == "dx":
-        diffs = song.difficulties.dx
+    if kind == "utage" and song.difficulties.utage:
+        subtitle, score_rows, score_stats, note_rows = _utage_views(song.difficulties.utage, scores)
     else:
-        diffs = song.difficulties.standard
+        diffs = song.difficulties.dx if kind == "dx" else song.difficulties.standard
+        has_fit = any(bool(d.level_fit) for d in diffs)
 
-    y = 100
-    for num, diff in enumerate(diffs):
-        if num >= 5:
-            break
-
-        im.alpha_composite(Image.open(PIC_DIR / f"d-{num}.png"), (650, 235 + y * num))
-
-        score = next((s for s in scores if s.song_difficulty.value == num), None)
-
-        if score:
-            im.alpha_composite(Image.open(PIC_DIR / "ra-dx.png").resize((102, 44)), (850, 272 + y * num))
-
-            # DX Score Stars
-            max_dx = diff.notes.total * 3
-            dx_val = score.dx_score
-            dx_star = dx_score(int(dx_val / max_dx * 100)) if max_dx > 0 else 0
-
-            if dx_star != 0:
-                im.alpha_composite(
-                    Image.open(PIC_DIR / f"UI_GAM_Gauge_DXScoreIcon_0{dx_star}.png").resize((32, 19)),
-                    (851, 296 + y * num),
-                )
-
-            tb.draw(916, 304 + y * num, 13, f"{dx_val}/{max_dx}", default_color, "mm")
-
-            im.alpha_composite(Image.open(PIC_DIR / "fcfs_score.png").resize((100, 48)), (737, 265 + y * num))
-
-            if score.fc:
-                fc_str = FCL.get(score.fc.value, "")
-                if fc_str:
-                    im.alpha_composite(
-                        Image.open(PIC_DIR / f"UI_CHR_PlayBonus_{fc_str}.png").resize((60, 60)), (732, 258 + y * num)
-                    )
-            if score.fs:
-                fs_str = FSL.get(score.fs.value, "")
-                if fs_str:
-                    im.alpha_composite(
-                        Image.open(PIC_DIR / f"UI_CHR_PlayBonus_{fs_str}.png").resize((60, 60)), (780, 258 + y * num)
-                    )
-
-            # im.alpha_composite(Image.open(PIC_DIR / "ra.png"), (1350, 400 + y * num))
-
-            rate_str = SCORE_RANK_L.get(score.rate.value, "D")
-            im.alpha_composite(
-                Image.open(PIC_DIR / f"UI_TTR_Rank_{rate_str}.png").resize((126, 56)), (965, 265 + y * num)
+        note_rows = []
+        for idx, diff in enumerate(diffs[: len(DIFFICULTY_KEYS)]):
+            diff_key = DIFFICULTY_KEYS[idx]
+            note_rows.append(
+                {
+                    "diff_key": diff_key,
+                    "constant": f"{diff.level_value:.1f}",
+                    "fit": f"{diff.level_fit:.2f}" if diff.level_fit else "-",
+                    "notes": _format_notes(diff.notes),
+                }
             )
 
-            tb.draw(510, 292 + y * num, 42, f"{score.achievements:.4f}%", default_color, "lm")
-            tb.draw(685, 248 + y * num, 25, f"{diff.level_value}", (255, 255, 255, 255), "mm")
-            tb.draw(915, 283 + y * num, 18, f"{score.dx_rating}", default_color, "mm")
+        charter_candidates = [
+            (idx, d) for idx, d in enumerate(diffs[: len(DIFFICULTY_KEYS)]) if idx >= 2 and d.level_value > 0
+        ] or [(idx, d) for idx, d in enumerate(diffs[: len(DIFFICULTY_KEYS)]) if d.level_value > 0]
+        for idx, diff in charter_candidates:
+            charter = diff.note_designer.strip() if diff.note_designer else "-"
+            threshold_rows.append(
+                {
+                    "diff_key": DIFFICULTY_KEYS[idx],
+                    "charter": charter if charter else "-",
+                    "ratings": [
+                        str(int(diff.level_value * factor * ach + 1e-9)) for _, _, ach, factor in RATING_THRESHOLDS
+                    ],
+                }
+            )
 
-            if score.play_count:
-                tb.draw(750, 243 + y * num, 22, f"Play Count: {score.play_count}", default_color, "lm")
+        score_rows = []
+        score_stats = []
+        if scores is not None:
+            by_diff = {s.song_difficulty.value: s for s in scores if s.song_type.value == kind}
+            if not by_diff:
+                by_diff = {s.song_difficulty.value: s for s in scores}
+            has_any_pc = any(bool(s.play_count) for s in by_diff.values())
+            played_count = 0
+            for idx, diff in enumerate(diffs[: len(DIFFICULTY_KEYS)]):
+                diff_key = DIFFICULTY_KEYS[idx]
+                score = by_diff.get(idx)
+                if score is not None:
+                    played_count += 1
+                    max_dx = diff.notes.total * 3
+                    stars = score.dx_star or (calc_dx_stars(int(score.dx_score / max_dx * 100)) if max_dx > 0 else 0)
+                    score_rows.append(
+                        {
+                            "diff_key": diff_key,
+                            "played": True,
+                            "primary": f"{score.achievements:.4f}%",
+                            "badges": score_badges(score),
+                            "rating": int(score.dx_rating),
+                            "dx_score": f"{score.dx_score}/{max_dx}" if max_dx else str(score.dx_score),
+                            "stars": min(stars, 5),
+                            "play_count": score.play_count,
+                            "has_pc_col": has_any_pc,
+                        }
+                    )
+                else:
+                    score_rows.append({"diff_key": diff_key, "played": False})
+            score_stats = [("PLAYED", f"{played_count}/{len(diffs[: len(DIFFICULTY_KEYS)])}")]
 
-        else:
-            tb.draw(685, 248 + y * num, 25, f"{diff.level_value}", (255, 255, 255, 255), "mm")
-            mr.draw(800, 300 + y * num, 30, "未游玩", default_color, "mm")
+        tag_items = _collect_tags(song, kind, diffs, tags)
 
-    if len(diffs) == 4:
-        mr.draw(800, 300 + y * 4, 30, "没有该难度", default_color, "mm")
+    song_view = {
+        "cover": song_cover_url(song.id),
+        "badges": header_badges,
+        "title": song.title,
+        "artist": song.artist,
+        "subtitle": subtitle,
+        "metrics": [
+            ("SONG ID", str(song.id)),
+            ("BPM", str(song.bpm)),
+            ("VERSION", version_name(song.version)),
+        ],
+    }
 
-    mr.draw(
-        600, 827, 22, "Designed by Yuri-YuzuChaN & BlueDeer233. Generated by NoneBot-Plugin-Rikka", default_color, "mm"
+    return render_html(
+        "song.html.j2",
+        FONTS,
+        width=WIDTH,
+        credit=CREDIT,
+        repo=REPO,
+        source_time=format_footer_time(provider=provider, sync_date=sync_date, timestamp=timestamp),
+        song=song_view,
+        score_rows=score_rows,
+        score_stats=score_stats,
+        has_fit=has_fit,
+        note_columns=NOTE_COLUMNS,
+        note_rows=note_rows,
+        threshold_headers=[(style_key, label) for style_key, label, _, _ in RATING_THRESHOLDS],
+        threshold_rows=threshold_rows,
+        tags=tag_items,
+        aliases=_clean_aliases(song.title, aliases),
     )
 
-    return im
+
+async def render_mai_song(
+    song: MaiSong,
+    scores: Optional[Sequence[PlayerMaiScore]] = None,
+    *,
+    song_type: Optional[SheetKind] = None,
+    aliases: Sequence[str] = (),
+    provider: Optional[str] = None,
+    sync_date: Optional[str] = None,
+) -> bytes:
+    """渲染舞萌单曲详情与游玩成绩合并卡，返回 PNG。"""
+    html = build_mai_song_html(
+        song,
+        scores,
+        song_type=song_type,
+        aliases=aliases,
+        provider=provider,
+        sync_date=sync_date,
+    )
+    return await capture(html, width=WIDTH)

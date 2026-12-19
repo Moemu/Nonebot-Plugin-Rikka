@@ -1,45 +1,56 @@
-from typing import List
+"""中二节奏成绩列表图（Recent 50 / AJ 50 / 分页成绩列表），与 ``b30`` 共用同一套模板与卡片样式。"""
 
-from PIL import Image
+from __future__ import annotations
 
-from ...score import PlayerChuInfo, PlayerChuScore
-from ._base import ScoreBaseImage
+from typing import Optional
+
+from ...score.chunithm import PlayerChuInfo, PlayerChuScore
+from ..web import capture, format_footer_time, render_html
+from .b30 import (
+    CREDIT,
+    REPO,
+    WIDTH,
+    LevelValue,
+    lookup_level_value,
+    player_view,
+    section_view,
+)
+from .theme import FONTS
+
+MIN_HEIGHT = 1553
+"""单分区满 50 曲（10 行 × 5 列）时的整页高度。"""
 
 
-class DrawChuScores(ScoreBaseImage):
-    """
-    绘制成绩列表图
-    """
+def build_chu_scorelist_html(
+    player: PlayerChuInfo,
+    scores: list[PlayerChuScore],
+    title: str = "RECENT 50",
+    *,
+    provider: str = "lxns",
+    level_value: LevelValue = lookup_level_value,
+    timestamp: Optional[str] = None,
+) -> str:
+    """把单分区成绩列表渲染为完整 HTML。"""
+    page_scores = scores[:50]
+    return render_html(
+        "chunithm/b30.html.j2",
+        FONTS,
+        width=WIDTH,
+        min_height=MIN_HEIGHT,
+        credit=CREDIT,
+        repo=REPO,
+        source_time=format_footer_time(provider=provider, sync_date=player.upload_time, timestamp=timestamp),
+        player=player_view(player, page_scores, level_value),
+        sections=[section_view(title, page_scores, level_value)],
+    )
 
-    def __init__(self, image: Image.Image | None = None) -> None:
-        super().__init__(image)
 
-        self.width = 1400
-        self.height = 1600
-
-        self._reset_im()
-
-    def draw_scorelist(
-        self, player_info: PlayerChuInfo, scores: List[PlayerChuScore], title: str, page: int = 1, page_size: int = 50
-    ) -> Image.Image:
-        """
-        绘制分页成绩列表
-
-        :param player_info: 玩家信息
-        :param scores: 成绩列表
-        :param title: 标题
-        :param page: 当前页码
-        :param page_size: 每个页码展示的成绩长度
-        :return: 绘制后的图片
-        """
-        self._reset_im()
-
-        self._draw_header(player_info)
-
-        scores = scores[(page - 1) * page_size : page * page_size]
-        y = self.header_h + self.section_gap
-        y = self._draw_section(y, title, scores, page_size, (40, 185, 110))
-
-        self._draw_footer()
-
-        return self._im
+async def render_chu_scorelist(
+    player: PlayerChuInfo,
+    scores: list[PlayerChuScore],
+    title: str = "RECENT 50",
+    *,
+    provider: str = "lxns",
+) -> bytes:
+    """渲染中二节奏 Recent 50 / 分页成绩列表，返回 PNG。"""
+    return await capture(build_chu_scorelist_html(player, scores, title, provider=provider), width=WIDTH)
