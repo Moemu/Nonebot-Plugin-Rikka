@@ -313,6 +313,7 @@ def format_allnet_server_status(status: Mapping[str, Any]) -> str:
 
     title_ok = bool(title.get("ok"))
     title_elapsed = _fmt_elapsed_ms(title.get("elapsed_ms"))
+    title_elapsed_ms = title.get("elapsed_ms")
     title_empty = bool(title.get("empty_response"))
 
     lines: list[str] = [header]
@@ -329,7 +330,7 @@ def format_allnet_server_status(status: Mapping[str, Any]) -> str:
     title_line = f"- 舞萌游戏服务(Title): {'正常' if title_ok else '异常'} ({title_elapsed})"
     if title_ok and title_empty:
         title_line += " | 空响应（可能是 Bot 所属服务器 IP 被限制请求）"
-    elif not title_ok and title_elapsed > "5000ms":
+    elif not title_ok and isinstance(title_elapsed_ms, (int, float)) and title_elapsed_ms > 5000:
         title_line += " | 响应超时"
     lines.append(title_line)
 
