@@ -126,23 +126,15 @@
   plugins = ["nonebot_plugin_rikka"]
   ```
 
-2. 获取静态资源文件：
-    本项目的渲染资源使用到了 [Yuri-YuzuChaN/maimaiDX](https://github.com/Yuri-YuzuChaN/maimaiDX) 提供到的文件。
-    从 [私人云盘](https://cloud.yuzuchan.moe/f/1bUn/Resource.7z), [OneDrive](https://yuzuai-my.sharepoint.com/:u:/g/personal/yuzu_yuzuchan_moe/EdGUKRSo-VpHjT2noa_9EroBdFZci-tqWjVZzKZRTEeZkw?e=a1TM40) 中下载静态资源文件，并解压到机器人根目录下的 `static` 文件夹中。
-    如果服务器更新了新歌但是本地不存在对应的资源文件时，插件会自动获取更新。参考第四小节。
-    （注：对于 `nb plugin install` 等非克隆方法搭建的服务，你可能需要复制仓库目录下的 `static` 文件夹到你的机器人根目录下）
+2. 配置查分器开发者密钥，参考配置小节获取配置文件格式。你至少需要配置 [落雪咖啡屋(未绑定的首选)](https://maimai.lxns.net/), [水鱼查分器](https://www.diving-fish.com/maimaidx/prober/) 任意一个开发者密钥才可正常使用插件功能。
 
-3. 配置查分器开发者密钥，参考配置小节获取配置文件格式。你至少需要配置 [落雪咖啡屋(未绑定的首选)](https://maimai.lxns.net/), [水鱼查分器](https://www.diving-fish.com/maimaidx/prober/) 任意一个开发者密钥才可正常使用插件功能。
+3. 运行 `python -m playwright install chromium` 来安装 playwright 浏览器环境，用于模拟浏览器请求游戏资源、获取舞萌状态页截图和渲染成绩图。
 
-4. 运行 `python -m playwright install chromium` 来安装 playwright 浏览器环境，用于模拟浏览器请求游戏资源和获取舞萌状态页截图。
+4. 启动 Nonebot 项目并根据提示运行数据库迁移脚本。
 
-5. 启动 Nonebot 项目并根据提示运行数据库迁移脚本
-
-6. 更新乐曲信息：
-    使用 SUPERUSER 账号执行指令: `.update songs`（更新本地乐曲信息）, `.update alias`（更新乐曲别名）, `.update chart`（更新乐曲拟合系数等信息）。
-    当服务器更新了新歌时建议再跑一次上面的三个指令。
-
-7. （可选）如果需要支持乐曲标签，您需要自行获取来自 [DXRating](https://dxrating.net/search) 的 `combined_tags.json` 并放置在 `static` 文件夹中
+5. 更新乐曲与标签数据：
+   使用 SUPERUSER 账号执行 `.update`（全量更新），或按需分项执行：`.update songs`（乐曲库）、`.update alias`（乐曲别名）、`.update chart`（拟合定数）、`.update tags`（从 [DXRating](https://dxrating.net/search) 上游拉取的谱面标签）。
+   当服务器更新了新歌时建议再跑一次 `.update`。
 
 ## 配置⚙️
 
@@ -153,31 +145,26 @@
 | `add_alias_need_admin`         | 添加别名需要管理员权限                                       | `bool`                      | `True`                                   |
 | `log_level`                    | 接管全局日志时的控制台日志等级；未接管时由 NoneBot 全局配置决定 | `str`                       | `debug`                                  |
 | `override_global_logger`       | 是否接管 NoneBot 全局日志处理器（会移除默认处理器并改写全局控制台格式，仅建议单 Rikka Bot 环境开启） | `bool`                      | `False`                                  |
-| `static_resource_path`         | 自定义静态资源路径（该目录下至少存在 `mai` 文件夹）          | `str`                       | `static`                                 |
+| `static_resource_path`         | 自定义静态资源与缓存目录（启动时自动创建子目录）             | `str`                       | `static`                                 |
 | `lxns_developer_api_key`       | 落雪咖啡屋开发者密钥（两个开发者密钥二选一）                 | `Optional[str]`             | `None`                                   |
 | `divingfish_developer_api_key` | 水鱼查分器开发者密钥                                         | `Optional[str]`             | `None`                                   |
 | `enable_arcade_provider`       | 启用 Maimai.py 的机台源查询（需要将此值设置为 True 才可以查询 PC 数） | `bool`                      | `False`                                  |
 | `maistatus_url`                | 舞萌状态页地址，用于渲染 `.maistatus`                        | `Optional[str]`             | `https://status.snowy.moe/status/maimai` |
-| `scorelist_bg`                 | 成绩图背景，建议比例 8:7                                     | `Optional[str]`             | `None`                                   |
 | `scorelist_font_main`          | 成绩图主字体文件                                             | `Optional[str]`             | `None`                                   |
-| `scorelist_font_color`         | 成绩图默认文字颜色                                           | `tuple[int, int, int, int]` | `(124, 129, 255, 255)`                   |
 | `scorelist_font_num`           | 成绩图数字字体文件                                           | `Optional[str]`             | `None`                                   |
-| `scorelist_element_opacity`    | 成绩图元素不透明度（0.0 ~ 1.0）                              | `float`                     | `1.0`                                    |
 | `enable_subscribe_function`    | 启用机厅列表更新订阅功能（需要平台支持，建议在测试后使用）   | `bool`                      | `False`                                  |
 
 有关 `enable_arcade_provider` 的说明: 部分功能需要连接至游戏服务器才可使用（比如 PC 数获取和水鱼查分器更新），但由于服务器对机房 IP 做出了限制，在部分网络环境下无法与官方服务器通信（使用 `.status` 命令以确认），因此此配置项默认为 `False` 并禁用相关功能。
 
 ## 关于🎗️
 
-本项目基于 [MIT License](https://github.com/Moemu/Nonebot-Plugin-Rikka/blob/main/LICENSE) 许可证提供，涉及到再分发时请保留许可文件的副本。除此之外，另有 [Yuri-YuzuChaN/maimaiDX](https://github.com/Yuri-YuzuChaN/maimaiDX) 的许可证副本 [License](./nonebot_plugin_rikka/painters/LICENSE)
+本项目基于 [MIT License](https://github.com/Moemu/Nonebot-Plugin-Rikka/blob/main/LICENSE) 许可证提供，涉及到再分发时请保留许可文件的副本。
 
 本项目的产生离不开下列开发者的支持，感谢你们的贡献：
 
 ![[Rikka 的贡献者们](https://github.com/Moemu/Nonebot-Plugin-Rikka/contributors)](https://contrib.rocks/image?repo=Moemu/Nonebot-Plugin-Rikka)
 
-本项目的渲染逻辑 ([painters](./nonebot_plugin_rikka/painters/)) 和资源修改或引用自 [Yuri-YuzuChaN/maimaiDX](https://github.com/Yuri-YuzuChaN/maimaiDX)，感谢上游项目的代码实现和游戏资源整理
-
-本项目的分数查询功能基于 [TrueRou/maimai.py](https://github.com/TrueRou/maimai.py) 提供的框架进行开发，部分机台通信功能参考了某些神秘项目 ~~（我不知道能不能说但是它是开源的如果需要可以私下来找我更新反正阿里嘎多）~~。
+本项目的渲染逻辑 ([painters](./nonebot_plugin_rikka/painters/)) 是由 [@Moemu](https://github.com/Moemu) 独立设计的，遵循本项目的 MIT 许可证。在[先前的实现](ttps://github.com/Moemu/Nonebot-Plugin-Rikka/tree/v2.4.1)中参考了 [Yuri-YuzuChaN/maimaiDX](https://github.com/Yuri-YuzuChaN/maimaiDX) 等人的渲染模块进行排版，在这里感谢上游项目的代码实现和游戏资源整理
 
 <a href="https://www.afdian.com/a/Moemu" target="_blank"><img src="https://pic1.afdiancdn.com/static/img/welcome/button-sponsorme.png" alt="afadian" style="height: 45px !important;width: 163px !important;"></a>
 

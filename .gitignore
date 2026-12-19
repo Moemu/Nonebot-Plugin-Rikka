@@ -179,3 +179,4 @@ yarn-error.log
 bot.py
 nonebot-plugin-rikka-extra
 test_server_status.py
+.preview/
