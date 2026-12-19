@@ -83,7 +83,7 @@
 | `.chu minfo <id\|曲名\|别名>`                  | 获取乐曲信息                                  |
 | `.chu score <id\|曲名\|别名>`                  | 获取玩家游玩该乐曲的成绩                      |
 | `.chu scorelist [等级\|定数] [页码]`           | 获取指定条件的成绩列表                        |
-| `.chu random`                                  | 随机获取一首乐曲                              |
+| `.chu random [难度] [等级\|定数]`              | 随机获取一首乐曲（可选难度、等级、定数）      |
 | **店铺查询**                                   |                                               |
 | `.location-mai list [num]`                     | 列出前 num 个舞萌店铺                         |
 | `.location-mai search <name>`                  | 搜索舞萌店铺                                  |

@@ -1,13 +1,14 @@
 import random
 import re
 from asyncio import TimeoutError
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import wraps
 from io import BytesIO
 from pathlib import Path
 from time import perf_counter
 from traceback import format_exc
-from typing import Literal, Optional
+from typing import Literal, Mapping, Optional, Sequence
 
 from aiohttp.client_exceptions import ClientResponseError
 from arclet.alconna import Alconna, AllParam, Args
@@ -36,7 +37,6 @@ from nonebot_plugin_session import (
 )
 
 from .config import config
-from .constants import CHU_VERSION_MAP, MAI_VERSION_MAP
 from .database import (
     LocationSubscriptionORM,
     MaiPlayCountORM,
@@ -101,14 +101,11 @@ from .functions.queue import (
     parse_queue_keyword,
 )
 from .functions.recommend_songs import get_player_raise_score_songs
-from .functions.song_tags import (
-    get_songs_tags,
-    is_song_tags_available,
-    update_local_tags_file,
-)
-from .models.chu_song import ChuSong
+from .functions.song_tags import is_song_tags_available, update_local_tags_file
+from .models.chu_song import ChuSong, ChuSongDifficulty
 from .models.queue import parse_aliases, parse_machines
 from .models.song import MaiSong
+from .models.song import SongDifficulty as MaiSongDifficulty
 from .painters.help import render_help
 from .painters.web.render import PROVIDER_CN_NAMES
 from .renderer import ChuPicRenderer, MaiPicRenderer
@@ -122,6 +119,7 @@ from .score.maimai import (
     DivingFishParams,
     DivingFishScoreProvider,
     LXNSScoreProvider,
+    PlayerMaiScore,
     PlayerNotBoundError,
     SongType,
     attach_play_counts,
@@ -186,116 +184,6 @@ async def _send_message(
         await response.finish()
     else:
         await response.send()
-
-
-def _build_maisong_info_message(song: MaiSong) -> tuple[str, list[bytes | BytesIO]]:
-    """Reuseable builder for song info replies."""
-    base_id = song.id - 100000 if song.id > 100000 else (song.id - 10000 if song.id > 10000 else song.id)
-    song_cover = Path(config.static_resource_path) / "mai" / "cover" / f"{base_id}.png"
-
-    if not song_cover.exists():
-        dx_song_id = base_id + 10000  # DX 版封面
-        song_cover = Path(config.static_resource_path) / "mai" / "cover" / f"{dx_song_id}.png"
-        if not song_cover.exists():
-            logger.warning(f"未找到乐曲 {song.id} 的封面图片")
-            song_cover = Path(config.static_resource_path) / "mai" / "cover" / "0.png"
-
-    response_difficulties_content = []
-
-    if song.difficulties.standard:
-        std_diffs = "/".join([str(diff.level_value) for diff in song.difficulties.standard])
-        response_difficulties_content.append(f"定数: {std_diffs}")
-
-        if song.difficulties.standard[0].level_fit is not None:
-            fit_diffs = "/".join(
-                [
-                    "{:.2f}".format(diff.level_fit) if diff.level_fit is not None else f"{diff.level}"
-                    for diff in song.difficulties.standard
-                ]
-            )
-            response_difficulties_content.append(f"拟合定数: {fit_diffs}")
-
-        if is_song_tags_available():
-            song_tags_content = []
-            tags_expert = get_songs_tags(song.title, "std", "expert")
-            tags_master = get_songs_tags(song.title, "std", "master")
-            if tags_expert:
-                song_tags_content.append(f"{', '.join(tags_expert)}(Expert)")
-            if tags_master:
-                song_tags_content.append(f"{', '.join(tags_master)}(Master)")
-            if len(song.difficulties.standard) == 5:
-                tags_remaster = get_songs_tags(song.title, "std", "remaster")
-                song_tags_content.append(f"{', '.join(tags_remaster)}(Re:master)" if tags_remaster else "")
-            if song_tags_content:
-                response_difficulties_content.append("铺面标签: " + "; ".join(song_tags_content))
-
-    if song.difficulties.dx:
-        dx_diffs = "/".join([str(diff.level_value) for diff in song.difficulties.dx])
-        response_difficulties_content.append(f"定数(DX): {dx_diffs}")
-
-        if song.difficulties.dx[0].level_fit is not None:
-            fit_diffs = "/".join(
-                [
-                    "{:.2f}".format(diff.level_fit) if diff.level_fit is not None else f"{diff.level}"
-                    for diff in song.difficulties.dx
-                ]
-            )
-            response_difficulties_content.append(f"拟合定数(DX): {fit_diffs}")
-
-        if is_song_tags_available():
-            song_tags_content = []
-            tags_expert = get_songs_tags(song.title, "dx", "expert")
-            tags_master = get_songs_tags(song.title, "dx", "master")
-            if tags_expert:
-                song_tags_content.append(f"{', '.join(tags_expert)}(Expert)")
-            if tags_master:
-                song_tags_content.append(f"{', '.join(tags_master)}(Master)")
-            if len(song.difficulties.dx) == 5:
-                tags_remaster = get_songs_tags(song.title, "dx", "remaster")
-                song_tags_content.append(f"{', '.join(tags_remaster)}(Re:master)" if tags_remaster else "")
-            if song_tags_content:
-                response_difficulties_content.append("铺面标签(DX): " + "; ".join(song_tags_content))
-
-    return (
-        (
-            _MAI_SONG_INFO_TEMPLATE.format(
-                title=song.title,
-                id=song.id,
-                artist=song.artist,
-                genre=song.genre,
-                bpm=song.bpm,
-                version=MAI_VERSION_MAP.get(song.version // 100, "未知版本"),
-            )
-        )
-        + ("\n".join(response_difficulties_content)),
-        [song_cover.read_bytes()] if song_cover.exists() else [],
-    )
-
-
-def _build_chusong_info_message(song: ChuSong) -> tuple[str, list[bytes | BytesIO]]:
-
-    song_cover = Path(config.static_resource_path) / "chu" / "cover" / f"{song.id}.png"
-
-    if not song_cover.exists():
-
-        logger.warning(f"未找到中二节奏乐曲 {song.id} 的封面图片")
-
-        song_cover = Path(config.static_resource_path) / "chu" / "cover" / "CHU_UI_Jacket_0000.png"
-
-    diff_values = "/".join([str(d.level_value) for d in song.difficulties.difficulties])
-
-    return (
-        _CHU_SONG_INFO_TEMPLATE.format(
-            title=song.title,
-            id=song.id,
-            artist=song.artist,
-            genre=song.genre,
-            bpm=song.bpm,
-            version=CHU_VERSION_MAP.get(song.version, f"未知版本 ({song.version})"),
-            diff_values=diff_values,
-        ),
-        [song_cover.read_bytes()] if song_cover.exists() else [],
-    )
 
 
 def catch_exception(reply_prefix: str = "发生了未知错误", reply_error: bool = True):
@@ -363,24 +251,108 @@ def _parse_trend_time_window(raw_time_range: str) -> tuple[int | None, str | Non
 
 COMMAND_PREFIXES = [".", "/"]
 
-_MAI_SONG_INFO_TEMPLATE = """[舞萌DX] 乐曲信息
-{title}({id})
-艺术家: {artist}
-分类: {genre}
-BPM: {bpm}
-版本: {version}
-"""
+_MAI_DIFFICULTY_VALUES = {
+    "BASIC": 0,
+    "ADVANCED": 1,
+    "EXPERT": 2,
+    "MASTER": 3,
+    "REMASTER": 4,
+    "RE:MASTER": 4,
+}
+_CHU_DIFFICULTY_VALUES = {
+    "BASIC": 0,
+    "ADVANCED": 1,
+    "EXPERT": 2,
+    "MASTER": 3,
+    "ULTIMA": 4,
+    "WORLDS_END": 5,
+    "WORLDSEND": 5,
+}
 
-_CHU_SONG_INFO_TEMPLATE = """[中二节奏] 乐曲信息
-{title}({id})
-艺术家: {artist}
-分类: {genre}
-BPM: {bpm}
-版本: {version}
-定数: {diff_values}
-"""
 
-_DIFFICULTY_VALUE_MAP = {"BASIC": 0, "ADVANCED": 1, "EXPERT": 2, "MASTER": 3, "REMASTER": 4, "RE:MASTER": 4}
+@dataclass(frozen=True)
+class _RandomSongFilter:
+    """一次随机抽曲请求的难度 / 标级 / 定数条件。"""
+
+    difficulty: int | None = None
+    level: str | None = None
+    level_value: float | None = None
+
+
+def _parse_random_filter(
+    raw_filters: str,
+    difficulty_values: Mapping[str, int],
+    difficulty_hint: str,
+) -> _RandomSongFilter:
+    """解析最多两个无序条件；无法识别的词保留原样报回给用户。"""
+    tokens = raw_filters.split()
+    if len(tokens) > 2:
+        raise ValueError("参数过多，最多填写难度与等级/定数两个条件哦~")
+
+    difficulty: int | None = None
+    level: str | None = None
+    level_value: float | None = None
+    invalid_tokens: list[str] = []
+
+    for token in tokens:
+        if token.upper() in difficulty_values:
+            if difficulty is not None:
+                invalid_tokens.append(token)
+                continue
+            difficulty = difficulty_values[token.upper()]
+            continue
+
+        if re.fullmatch(r"\d+\+?", token):
+            if level is not None:
+                invalid_tokens.append(token)
+                continue
+            level = token
+            continue
+
+        if re.fullmatch(r"\d+(?:\.\d+)?", token):
+            if level_value is not None:
+                invalid_tokens.append(token)
+                continue
+            level_value = float(token)
+            continue
+
+        invalid_tokens.append(token)
+
+    if invalid_tokens:
+        raise ValueError(
+            f"以下参数无法识别: {' '.join(invalid_tokens)}，请使用难度({difficulty_hint})、"
+            "等级(如12+)或定数(如12.7)重试~"
+        )
+    return _RandomSongFilter(difficulty, level, level_value)
+
+
+def _chart_matches_random_filter(
+    chart: MaiSongDifficulty | ChuSongDifficulty,
+    condition: _RandomSongFilter,
+) -> bool:
+    """判断单张谱面是否同时满足难度、标级与定数条件。"""
+    return (
+        (condition.difficulty is None or chart.difficulty == condition.difficulty)
+        and (condition.level is None or chart.level == condition.level)
+        and (condition.level_value is None or abs(chart.level_value - condition.level_value) <= 1e-6)
+    )
+
+
+def _mai_sheet_matches_random_filter(
+    charts: Sequence[MaiSongDifficulty],
+    condition: _RandomSongFilter,
+) -> bool:
+    return any(_chart_matches_random_filter(chart, condition) for chart in charts)
+
+
+def _match_mai_random_song(song: MaiSong, condition: _RandomSongFilter) -> SongType | None:
+    """返回满足筛选的舞萌谱面类型（DX 优先）；没有匹配谱面时返回 None。"""
+    if _mai_sheet_matches_random_filter(song.difficulties.dx, condition):
+        return SongType.DX
+    if _mai_sheet_matches_random_filter(song.difficulties.standard, condition):
+        return SongType.STANDARD
+    return None
+
 
 alconna_help = on_alconna(
     Alconna(
@@ -707,7 +679,7 @@ alconna_mai = on_alconna(
         ),
         Subcommand(
             "random",
-            Args["filters", AllParam(str)],
+            Args["filters?", AllParam(str)],
             alias={"随机乐曲", "随"},
             help_text="[舞萌DX]随机抽取乐曲 /mai random [难度] [等级|定数]",
         ),
@@ -788,7 +760,7 @@ alconna_random = on_alconna(
     Alconna(
         COMMAND_PREFIXES,
         "random",
-        Args["filters", AllParam(str)],
+        Args["filters?", AllParam(str)],
         meta=CommandMeta("[舞萌DX]随机抽取乐曲 /random [难度] [等级|定数]"),
     ),
     aliases={"随机乐曲", "随"},
@@ -834,7 +806,11 @@ alconna_chu = on_alconna(
             Args["name", AllParam(str)],
             help_text="[中二节奏]获取乐曲信息 /chu minfo <id|曲名>",
         ),
-        Subcommand("random", help_text="[中二节奏]随机获取一首乐曲"),
+        Subcommand(
+            "random",
+            Args["filters?", AllParam(str)],
+            help_text="[中二节奏]随机获取一首乐曲 /chu random [难度] [等级|定数]",
+        ),
         Subcommand(
             "score",
             Args["name", AllParam(str)],
@@ -2372,6 +2348,58 @@ def _infer_mai_song_type(song: MaiSong, raw_query: str) -> SongType:
     return SongType.DX if song.difficulties.dx else SongType.STANDARD
 
 
+async def _send_mai_song_card(
+    user_id: str,
+    db_session: async_scoped_session,
+    song: MaiSong,
+    *,
+    query_start: float,
+    song_type: SongType,
+    fallback_to_standard: bool,
+    strict_scores: bool,
+) -> None:
+    """查询单曲成绩并发送舞萌单曲合并卡；非严格模式忽略查分异常，严格模式抛给调用方。"""
+    aliases = await MaiSongAliasORM.get_aliases(db_session, song.id)
+    scores: Optional[list[PlayerMaiScore]] = None
+    provider_key: Optional[str] = None
+
+    try:
+        provider = await auto_get_score_provider(user_id, db_session)
+        params = await provider.resolve_params(db_session, user_id)
+        fetched = await provider.fetch_player_song_scores(params, song.id, song_type)
+        if not fetched and fallback_to_standard and song_type == SongType.DX and song.difficulties.standard:
+            std_fetched = await provider.fetch_player_song_scores(params, song.id, SongType.STANDARD)
+            if std_fetched:
+                song_type = SongType.STANDARD
+                fetched = std_fetched
+        if fetched or strict_scores:
+            scores = await attach_play_counts(fetched, db_session, user_id)
+            provider_key = provider.provider
+    except Exception as exc:
+        if strict_scores:
+            raise
+        logger.debug(f"[{user_id}] 单曲附带成绩查询跳过: {exc}")
+
+    query_elapsed = perf_counter() - query_start
+
+    draw_start = perf_counter()
+    pic = await renderer.render_mai_player_song_info(
+        song,
+        scores,
+        song_type=song_type.value,  # type: ignore[arg-type]
+        aliases=aliases,
+        provider=provider_key,
+    )
+    draw_elapsed = perf_counter() - draw_start
+
+    await _send_message(
+        user_id,
+        _build_render_stats_text(provider_key or "本地曲库", query_elapsed, draw_elapsed),
+        images=[pic],
+        finish=True,
+    )
+
+
 @alconna_minfo.handle()
 @alconna_mai.assign("minfo")
 @catch_exception()
@@ -2395,47 +2423,14 @@ async def handle_minfo(
         await _send_message(user_id, str(e), finish=True)
         return
 
-    aliases = await MaiSongAliasORM.get_aliases(db_session, song.id)
-    song_type = _infer_mai_song_type(song, raw_query)
-    scores: Optional[list] = None
-    source_name = "本地曲库"
-    provider_key: Optional[str] = None
-
-    try:
-        provider = await auto_get_score_provider(user_id, db_session)
-        params = await provider.resolve_params(db_session, user_id)
-        fetched = await provider.fetch_player_song_scores(params, song.id, song_type)
-        if not fetched and not raw_query.isdigit() and song_type == SongType.DX and song.difficulties.standard:
-            std_fetched = await provider.fetch_player_song_scores(params, song.id, SongType.STANDARD)
-            if std_fetched:
-                song_type = SongType.STANDARD
-                fetched = std_fetched
-        if fetched:
-            scores = await attach_play_counts(fetched, db_session, user_id)
-            provider_key = provider.provider
-            source_name = provider.provider
-    except PlayerNotBoundError:
-        pass
-    except Exception as exc:
-        logger.debug(f"[{user_id}] minfo 附带单曲成绩查询跳过: {exc}")
-
-    query_elapsed = perf_counter() - query_start
-
-    draw_start = perf_counter()
-    pic = await renderer.render_mai_player_song_info(
-        song,
-        scores,
-        song_type=song_type.value,  # type: ignore[arg-type]
-        aliases=aliases,
-        provider=provider_key,
-    )
-    draw_elapsed = perf_counter() - draw_start
-
-    await _send_message(
+    await _send_mai_song_card(
         user_id,
-        _build_render_stats_text(source_name, query_elapsed, draw_elapsed),
-        images=[pic],
-        finish=True,
+        db_session,
+        song,
+        query_start=query_start,
+        song_type=_infer_mai_song_type(song, raw_query),
+        fallback_to_standard=not raw_query.isdigit(),
+        strict_scores=False,
     )
 
 
@@ -2450,84 +2445,41 @@ async def handle_random(
     user_id = event.get_user_id()
 
     raw_filters = filters.result.extract_plain_text().strip() if filters.available else ""
-    tokens = [tok for tok in raw_filters.split() if tok]
-
-    if len(tokens) > 2:
-        await _send_message(user_id, "参数过多，最多填写难度与等级/定数两个条件哦~", finish=True)
+    try:
+        condition = _parse_random_filter(raw_filters, _MAI_DIFFICULTY_VALUES, "BASIC~RE:MASTER")
+    except ValueError as exc:
+        await _send_message(user_id, str(exc), finish=True)
         return
 
-    diff_value = None
-    diff_name = None
-    level_value = None
-    level_const = None
-    invalid_tokens: list[str] = []
+    logger.info(
+        f"[{user_id}] 随机抽取乐曲, 条件 diff={condition.difficulty}, "
+        f"level={condition.level}, const={condition.level_value}"
+    )
 
-    for tok in tokens:
-        up_tok = tok.upper()
-        up_tok = "REMASTER" if up_tok == "RE:MASTER" else up_tok
-        if up_tok in _DIFFICULTY_VALUE_MAP:
-            if diff_value is not None:
-                invalid_tokens.append(tok)
-                continue
-            diff_value = _DIFFICULTY_VALUE_MAP[up_tok]
-            diff_name = up_tok
-            continue
-
-        if re.fullmatch(r"\d+\+?", tok):
-            if level_value is not None:
-                invalid_tokens.append(tok)
-                continue
-            level_value = tok
-            continue
-
-        if "." in tok and re.fullmatch(r"\d+(?:\.\d+)?", tok):
-            if level_const is not None:
-                invalid_tokens.append(tok)
-                continue
-            try:
-                level_const = float(tok)
-            except ValueError:
-                invalid_tokens.append(tok)
-            continue
-
-        invalid_tokens.append(tok)
-
-    if invalid_tokens:
-        await _send_message(
-            user_id,
-            f"以下参数无法识别: {' '.join(invalid_tokens)}，请使用难度(BASIC~RE:MASTER)、等级(如12+)或定数(如12.7)重试~",
-            finish=True,
-        )
-        return
-
-    logger.info(f"[{user_id}] 随机抽取乐曲, 条件 diff={diff_name}, level={level_value}, const={level_const}")
-
+    query_start = perf_counter()
     song_ids = await MaiSongORM.get_all_song_ids(db_session)
     songs = await MaiSongORM.get_songs_info_by_ids(db_session, list(song_ids))
 
-    def match_song(song: MaiSong) -> bool:
-        candidates = list(song.difficulties.standard) + list(song.difficulties.dx)
-        for d in candidates:
-            if diff_value is not None and d.difficulty != diff_value:
-                continue
-            if level_value and d.level != level_value:
-                continue
-            if level_const is not None and abs(d.level_value - level_const) > 1e-6:
-                continue
-            return True
-        return False
+    matched: list[tuple[MaiSong, SongType]] = []
+    for song in songs:
+        song_type = _match_mai_random_song(song, condition)
+        if song_type is not None:
+            matched.append((song, song_type))
 
-    filtered_songs = [s for s in songs if match_song(s)]
-
-    if not filtered_songs:
+    if not matched:
         await _send_message(user_id, "未找到符合条件的乐曲喵，试试放宽条件再来一次吧~", finish=True)
         return
 
-    song = random.choice(filtered_songs)
-    await renderer._ensure_cover(song.id)
-    message, images = _build_maisong_info_message(song)
-
-    await _send_message(user_id, message, images, finish=True)
+    song, song_type = random.choice(matched)
+    await _send_mai_song_card(
+        user_id,
+        db_session,
+        song,
+        query_start=query_start,
+        song_type=song_type,
+        fallback_to_standard=_mai_sheet_matches_random_filter(song.difficulties.standard, condition),
+        strict_scores=False,
+    )
 
 
 @alconna_alias.assign("update")
@@ -2652,40 +2604,16 @@ async def handle_score(
         await _send_message(user_id, str(e), finish=True)
         return
 
-    aliases = await MaiSongAliasORM.get_aliases(db_session, song.id)
     song_type = _infer_mai_song_type(song, raw_query)
     logger.debug(f"[{user_id}] 2/5 推断为 {song_type.value} 铺面")
-
-    logger.debug(f"[{user_id}] 3/5 获得用户鉴权凭证...")
-    provider = await auto_get_score_provider(user_id, db_session)
-    params = await provider.resolve_params(db_session, user_id)
-
-    logger.debug(f"[{user_id}] 4/5 发起 API 请求玩家信息...")
-    scores = await provider.fetch_player_song_scores(params, song.id, song_type)
-    if not scores and not raw_query.isdigit() and song_type == SongType.DX and song.difficulties.standard:
-        std_scores = await provider.fetch_player_song_scores(params, song.id, SongType.STANDARD)
-        if std_scores:
-            song_type = SongType.STANDARD
-            scores = std_scores
-    scores = await attach_play_counts(scores, db_session, user_id)
-    query_elapsed = perf_counter() - query_start
-
-    logger.debug(f"[{user_id}] 5/5 渲染玩家数据...")
-    draw_start = perf_counter()
-    pic = await renderer.render_mai_player_song_info(
-        song,
-        scores,
-        song_type=song_type.value,  # type: ignore[arg-type]
-        aliases=aliases,
-        provider=provider.provider,
-    )
-    draw_elapsed = perf_counter() - draw_start
-
-    await _send_message(
+    await _send_mai_song_card(
         user_id,
-        _build_render_stats_text(provider.provider, query_elapsed, draw_elapsed),
-        images=[pic],
-        finish=True,
+        db_session,
+        song,
+        query_start=query_start,
+        song_type=song_type,
+        fallback_to_standard=not raw_query.isdigit(),
+        strict_scores=True,
     )
 
 
@@ -3438,7 +3366,11 @@ async def _get_chu_params(
             try:
                 provider = get_lxns_chu_provider()
                 info = await provider.fetch_player_info_by_qq(user_id)
-                return LXNSChuParams(friend_code=info.friend_code)
+                return LXNSChuParams(
+                    friend_code=info.friend_code,
+                    qq=user_id,
+                    user_key=bind_info.lxns_api_key if bind_info else None,
+                )
             except Exception as e:
                 logger.warning(f"[{user_id}] 中二好友码获取失败: {e}")
 
@@ -3450,6 +3382,64 @@ async def _get_chu_params(
 
     assert bind_info and bind_info.chu_friend_code
     return LXNSChuParams(friend_code=int(bind_info.chu_friend_code), qq=user_id, user_key=bind_info.lxns_api_key)
+
+
+async def _send_chu_song_card(
+    user_id: str,
+    db_session: async_scoped_session,
+    song: ChuSong,
+    *,
+    query_start: float,
+    score_provider: LXNSChuScoreProvider,
+    strict_scores: bool,
+) -> None:
+    """查询单曲成绩并发送中二节奏单曲合并卡；非严格模式忽略查分异常，严格模式抛给调用方。"""
+    aliases = await ChuSongAliasORM.get_aliases(db_session, song.id)
+    scores: Optional[list[PlayerChuScore]] = None
+    provider_key: Optional[str] = None
+
+    try:
+        params: Optional[LXNSChuParams] = None
+        if strict_scores:
+            params = await _get_chu_params(db_session, user_id, lxns_bind_required=True)
+        else:
+            bind_info = await UserBindInfoORM.get_user_bind_info(db_session, user_id)
+            if bind_info and bind_info.lxns_api_key:
+                params = LXNSChuParams(
+                    friend_code=int(bind_info.chu_friend_code) if bind_info.chu_friend_code else None,
+                    qq=user_id,
+                    user_key=bind_info.lxns_api_key,
+                )
+        if params is not None:
+            all_scores = await score_provider.fetch_player_scores(params)
+            matched = [s for s in all_scores if s.song_id == song.id]
+            if matched or strict_scores:
+                scores = matched
+                provider_key = "lxns"
+    except FinishedException:
+        raise
+    except Exception as exc:
+        if strict_scores:
+            raise
+        logger.debug(f"[{user_id}] 单曲附带成绩查询跳过: {exc}")
+
+    query_elapsed = perf_counter() - query_start
+
+    draw_start = perf_counter()
+    pic = await chu_renderer.render_chu_player_song_info(
+        song,
+        scores,
+        aliases=aliases,
+        provider=provider_key,
+    )
+    draw_elapsed = perf_counter() - draw_start
+
+    await _send_message(
+        user_id,
+        _build_render_stats_text(provider_key or "本地曲库", query_elapsed, draw_elapsed),
+        images=[pic],
+        finish=True,
+    )
 
 
 @alconna_chu.assign("help")
@@ -3599,40 +3589,13 @@ async def handle_chu_minfo(
         await _send_message(user_id, str(e), finish=True)
         return
 
-    aliases = await ChuSongAliasORM.get_aliases(db_session, song.id)
-    scores: Optional[list[PlayerChuScore]] = None
-    source_name = "本地曲库"
-    provider_key: Optional[str] = None
-
-    try:
-        bind_info = await UserBindInfoORM.get_user_bind_info(db_session, user_id)
-        if bind_info and bind_info.lxns_api_key:
-            params = await _get_chu_params(db_session, user_id, lxns_bind_required=True)
-            all_scores = await score_provider.fetch_player_scores(params)
-            matched = [s for s in all_scores if s.song_id == song.id]
-            if matched:
-                scores = matched
-                provider_key = "lxns"
-                source_name = "lxns"
-    except Exception as exc:
-        logger.debug(f"[{user_id}] chu minfo 附带单曲成绩查询跳过: {exc}")
-
-    query_elapsed = perf_counter() - query_start
-
-    draw_start = perf_counter()
-    pic = await chu_renderer.render_chu_player_song_info(
-        song,
-        scores,
-        aliases=aliases,
-        provider=provider_key,
-    )
-    draw_elapsed = perf_counter() - draw_start
-
-    await _send_message(
+    await _send_chu_song_card(
         user_id,
-        _build_render_stats_text(source_name, query_elapsed, draw_elapsed),
-        images=[pic],
-        finish=True,
+        db_session,
+        song,
+        query_start=query_start,
+        score_provider=score_provider,
+        strict_scores=False,
     )
 
 
@@ -3641,11 +3604,24 @@ async def handle_chu_minfo(
 async def handle_chu_random(
     event: Event,
     db_session: async_scoped_session,
+    filters: Match[UniMessage] = AlconnaMatch("filters"),
+    score_provider: LXNSChuScoreProvider = Depends(get_lxns_chu_provider),
 ):
     user_id = event.get_user_id()
 
-    logger.info(f"[{user_id}] [中二节奏] 随机抽取乐曲")
+    raw_filters = filters.result.extract_plain_text().strip() if filters.available else ""
+    try:
+        condition = _parse_random_filter(raw_filters, _CHU_DIFFICULTY_VALUES, "BASIC~ULTIMA、WORLDS_END")
+    except ValueError as exc:
+        await _send_message(user_id, str(exc), finish=True)
+        return
 
+    logger.info(
+        f"[{user_id}] [中二节奏] 随机抽取乐曲, 条件 diff={condition.difficulty}, "
+        f"level={condition.level}, const={condition.level_value}"
+    )
+
+    query_start = perf_counter()
     song_ids = await ChuSongORM.get_all_song_ids(db_session)
     if not song_ids:
         await _send_message(user_id, "乐曲数据库为空，请先执行 .update songs", finish=True)
@@ -3656,10 +3632,25 @@ async def handle_chu_random(
         await _send_message(user_id, "获取乐曲列表失败", finish=True)
         return
 
-    song = random.choice(songs)
-    await chu_renderer._ensure_cover(song.id)
-    message, images = _build_chusong_info_message(song)
-    await _send_message(user_id, message, images, finish=True)
+    filtered_songs = [
+        song
+        for song in songs
+        if any(_chart_matches_random_filter(chart, condition) for chart in song.difficulties.difficulties)
+    ]
+
+    if not filtered_songs:
+        await _send_message(user_id, "未找到符合条件的乐曲喵，试试放宽条件再来一次吧~", finish=True)
+        return
+
+    song = random.choice(filtered_songs)
+    await _send_chu_song_card(
+        user_id,
+        db_session,
+        song,
+        query_start=query_start,
+        score_provider=score_provider,
+        strict_scores=False,
+    )
 
 
 @alconna_chu.assign("score")
@@ -3686,32 +3677,13 @@ async def handle_chu_score(
         await _send_message(user_id, str(e), finish=True)
         return
 
-    aliases = await ChuSongAliasORM.get_aliases(db_session, song.id)
-
-    logger.debug(f"[{user_id}] 2/4 获得用户鉴权凭证...")
-    params = await _get_chu_params(db_session, user_id, lxns_bind_required=True)
-    logger.debug(f"[{user_id}] 1/4 鉴权参数: {params}")
-
-    logger.debug(f"[{user_id}] 3/4 发起 API 请求玩家信息...")
-    scores = await score_provider.fetch_player_scores(params)
-    scores = [s for s in scores if s.song_id == song.id]
-    query_elapsed = perf_counter() - query_start
-
-    logger.debug(f"[{user_id}] 4/4 渲染玩家数据...")
-    draw_start = perf_counter()
-    pic = await chu_renderer.render_chu_player_song_info(
-        song,
-        scores,
-        aliases=aliases,
-        provider="lxns",
-    )
-    draw_elapsed = perf_counter() - draw_start
-
-    await _send_message(
+    await _send_chu_song_card(
         user_id,
-        _build_render_stats_text("lxns", query_elapsed, draw_elapsed),
-        images=[pic],
-        finish=True,
+        db_session,
+        song,
+        query_start=query_start,
+        score_provider=score_provider,
+        strict_scores=True,
     )
 
 
