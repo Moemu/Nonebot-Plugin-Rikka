@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from datetime import date, datetime
 from decimal import ROUND_DOWN, Decimal
-from typing import Iterable, Literal, Mapping, Optional, TypeVar
+from typing import Any, Iterable, Literal, Mapping, Optional, TypeVar
 
 from nonebot_plugin_orm import async_scoped_session
 
@@ -291,3 +292,35 @@ async def attach_play_counts(
             score.play_count = play_count
 
     return scores
+
+
+@dataclass(frozen=True)
+class RatingTrendPoint:
+    """某一天的 DX Rating；``standard`` / ``dx`` 分别是旧版本、现版本谱面的合计（即 B35 / B15）。
+
+    ``version`` 是这条记录所属的游戏版本号（如 25500），用于在趋势图上按版本区分颜色。
+    """
+
+    day: date
+    total: int
+    standard: int
+    dx: int
+    version: int = 0
+
+
+def parse_rating_trend(trends: Iterable[Mapping[str, Any]]) -> list[RatingTrendPoint]:
+    """把各版本的趋势记录合并为按日期升序、每天一条的列表；日期无法解析的记录丢弃，同一天保留最后一条。"""
+    points: dict[date, RatingTrendPoint] = {}
+    for item in trends:
+        try:
+            day = datetime.fromisoformat(str(item.get("date", "")).replace("Z", "+00:00")).date()
+        except ValueError:
+            continue
+        points[day] = RatingTrendPoint(
+            day=day,
+            total=int(item.get("total", 0)),
+            standard=int(item.get("standard_total", 0)),
+            dx=int(item.get("dx_total", 0)),
+            version=int(item.get("version", 0)),
+        )
+    return [points[day] for day in sorted(points)]

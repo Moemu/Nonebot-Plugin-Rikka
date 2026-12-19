@@ -27,6 +27,7 @@ from ._schema import (
     TrophyColor,
 )
 from ._service import (
+    RatingTrendPoint,
     attach_play_counts,
     calculate_dx_star,
     compute_ap50_from_scores,
@@ -35,6 +36,7 @@ from ._service import (
     enrich_scores_metadata,
     ensure_songs_cache,
     filter_scores,
+    parse_rating_trend,
 )
 from .providers.diving_fish import DivingFishParams, DivingFishScoreProvider
 from .providers.lxns import LXNSParams, LXNSScoreProvider
@@ -147,4 +149,6 @@ __all__ = [
     "enrich_scores_metadata",
     "ensure_songs_cache",
     "filter_scores",
+    "RatingTrendPoint",
+    "parse_rating_trend",
 ]

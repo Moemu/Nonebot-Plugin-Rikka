@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, fields, replace
-from typing import Any, Optional, TypedDict
+from typing import Any, Optional, TypedDict, cast
 
 from aiohttp import ClientResponseError
 from async_lru import alru_cache
@@ -9,6 +10,7 @@ from nonebot import logger
 from nonebot_plugin_orm import async_scoped_session
 
 from ....config import config
+from ....constants import MAI_VERSION_MAP
 from ....database import MaiSongORM, UserBindInfoORM
 from .._base import BaseScoreProvider, PlayerNotBoundError
 from .._schema import (
@@ -39,6 +41,8 @@ class LXNSRatingTrend(TypedDict):
     standard_total: int
     dx_total: int
     date: str
+    version: int
+    """这条记录所属的游戏版本号，由 ``fetch_player_trend`` 合并各版本结果时补上。"""
 
 
 @dataclass(frozen=True)
@@ -282,9 +286,41 @@ class LXNSScoreProvider(BaseScoreProvider[LXNSParams]):
         scores = [self._score_unpack(raw) for raw in data]
         return enrich_scores_metadata(scores, MaiSongORM._cache)
 
+    @alru_cache(maxsize=128, ttl=10 * 60)
+    async def _fetch_player_trend_all(self, friend_code: str) -> list[LXNSRatingTrend]:
+        """并发拉取全部舞萌 DX 版本的趋势并合并；额外并发拉一次不带 version 的服务端默认最新版兜底。"""
+        versions = [code * 100 for code in sorted(MAI_VERSION_MAP) if code >= 200]
+        requests = [
+            self._get_resp(f"{friend_code}/trend", self._developer_api_key, query_params={"version": version})
+            for version in versions
+        ]
+        # 不带 version 参数由服务端返回当前最新版本，防止 MAI_VERSION_MAP 未及时更新时漏掉最新记录
+        requests.append(self._get_resp(f"{friend_code}/trend", self._developer_api_key))
+        chunks = await asyncio.gather(*requests, return_exceptions=True)
+
+        # 服务端默认现版本排在最后：它失败说明是鉴权或网络问题，原样抛出；旧版本失败只是少一段历史
+        latest_chunk = chunks[-1]
+        if isinstance(latest_chunk, BaseException):
+            raise latest_chunk
+
+        merged: list[LXNSRatingTrend] = []
+        seen_dates: set[str] = set()
+        for version, chunk in zip(versions, chunks[:-1]):
+            if isinstance(chunk, BaseException):
+                logger.warning(f"获取落雪 {version} 版本的 Rating 趋势失败: {chunk}")
+                continue
+            records = chunk.get("data", chunk) if isinstance(chunk, dict) else chunk
+            for item in records or []:
+                seen_dates.add(str(item.get("date", "")))
+                merged.append(cast(LXNSRatingTrend, {**item, "version": version}))
+
+        latest_records = latest_chunk.get("data", latest_chunk) if isinstance(latest_chunk, dict) else latest_chunk
+        unmapped_version = versions[-1] + 500
+        for item in latest_records or []:
+            if str(item.get("date", "")) not in seen_dates:
+                merged.append(cast(LXNSRatingTrend, {**item, "version": unmapped_version}))
+        return merged
+
     async def fetch_player_trend(self, friend_code: str) -> list[LXNSRatingTrend]:
-        """获取玩家 DX Rating 趋势。"""
-        endpoint = f"{friend_code}/trend"
-        response = await self._get_resp(endpoint, self._developer_api_key)
-        data: list[LXNSRatingTrend] = response.get("data", response)
-        return data
+        """获取玩家全部版本的 DX Rating 趋势（缓存 10 分钟）。"""
+        return await self._fetch_player_trend_all(friend_code)

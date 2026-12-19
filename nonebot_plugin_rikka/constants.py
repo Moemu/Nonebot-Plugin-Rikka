@@ -23,6 +23,7 @@ MAI_VERSION_MAP = {
     240: "舞萌DX 2024",
     250: "舞萌DX 2025",
     255: "舞萌DX 2026",
+    260: "舞萌DX 2027",
 }
 
 CHU_VERSION_MAP = {
