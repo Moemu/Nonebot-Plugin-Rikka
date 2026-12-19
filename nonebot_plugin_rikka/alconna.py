@@ -61,6 +61,13 @@ from .extra_proxy import (
 )
 from .functions.analysis import get_player_strength
 from .functions.chart import build_chart_archive
+from .functions.command_help import (
+    build_help_sections,
+    build_help_text,
+    register_command_entries,
+    register_help_section,
+    set_help_meta,
+)
 from .functions.fortunate import generate_today_fortune
 from .functions.location import (
     get_chu_locations,
@@ -102,6 +109,7 @@ from .functions.song_tags import (
 from .models.chu_song import ChuSong
 from .models.queue import parse_aliases, parse_machines
 from .models.song import MaiSong
+from .painters.help import render_help
 from .painters.web.render import PROVIDER_CN_NAMES
 from .renderer import ChuPicRenderer, MaiPicRenderer
 from .score.chunithm import (
@@ -817,6 +825,7 @@ alconna_chu = on_alconna(
     Alconna(
         COMMAND_PREFIXES,
         "chu",
+        Subcommand("help", help_text="[中二节奏]生成 chu 子指令帮助列表"),
         Subcommand("b30", help_text="[中二节奏]生成玩家 Best 30"),
         Subcommand("r50", help_text="[中二节奏]生成玩家 Recent 50"),
         Subcommand("ap50", help_text="[中二节奏]生成玩家 ALL PERFECT 30", alias={"ap30", "aj50", "aj30"}),
@@ -927,75 +936,34 @@ alconna_location_chu = on_alconna(
 )
 
 
+# --- 帮助元数据 ---
+# 指令列表本身由 Alconna 元数据自动生成（见 functions/command_help.py），这里只声明运行时可用性与备注。
+for _arcade_write_matcher in (alconna_ticket, alconna_logout, alconna_unlock, alconna_give, alconna_map):
+    set_help_meta(_arcade_write_matcher, available=lambda: config.enable_arcade_write, hide_unavailable=True)
+
+set_help_meta(alconna_import, available=lambda: config.enable_arcade_provider)
+set_help_meta(
+    alconna_pc50,
+    available=lambda: config.enable_arcade_provider,
+    note="需通过 .import 导入游戏成绩",
+)
+set_help_meta(alconna_analysis, available=is_song_tags_available)
+set_help_meta(alconna_recommend, available=is_song_tags_available)
+
+
 @alconna_help.handle()
 async def handle_help(event: Event):
     user_id = event.get_user_id()
+    sections = build_help_sections()
 
-    help_text = (
-        "Rikka 查分器帮助:\n"
-        "--- 查分器相关 ---\n"
-        ".bind <查分器名称> <API密钥> 绑定查分器账号\n"
-        ".unbind <查分器名称> 解绑游戏账号/查分器\n"
-        ".source <查分器名称> 设置默认查分器\n"
-        "--- 舞萌DX ---\n"
-        ".mai help 获取舞萌指令列表\n"
-        ".mai b50 获取玩家 Best 50\n"
-        ".mai ap50 获取玩家 ALL PERFECT 50\n"
-        ".mai r50 获取玩家 Recent 50 (需绑定落雪查分器)\n"
-        ".mai n50 获取玩家拟合系数 Top-50\n"
-        f".mai pc50 生成玩家游玩次数 Top50 （{'当前不可用' if not config.enable_arcade_provider else '需通过 `.import` 导入游戏成绩'})\n"
-        ".mai chart <乐曲ID> 下载谱面并打包为 adx\n"
-        ".mai minfo <乐曲ID/别名> 获取乐曲信息\n"
-        ".mai score <乐曲ID/别名> 获取单曲游玩情况\n"
-        ".mai scorelist <level|ach|diff> [页码] 获取指定条件的成绩列表\n"
-        ".mai random 随机获取一首乐曲（可选难度、等级、定数）\n"
-        ".alias 管理乐曲别名（添加、查询、更新）\n"
-        ".update songs 更新乐曲信息数据库\n"
-        ".update alias 更新乐曲别名列表\n"
-        ".update chart 更新拟合定数文件\n"
-        ".update tags 更新谱面标签文件\n"
-        ".trend [时间范围] [simple|detailed] 获取玩家的 DX Rating 趋势（默认 simple；detailed 显示新旧版本分数）\n"
-        f".成分分析 根据 B100 获取玩家成分分析 {'(当前不可用)' if not is_song_tags_available() else ''}\n"
-        ".今日舞萌 获取今日出勤运势\n"
-        ".舞萌状态 检测服务器状态\n"
-        ".netupdate [版本] 查询机台更新事件（更新包清单）\n"
-        ".netupdate download [版本] 下载全部机台更新包（管理员）\n"
-        f".推分推荐 生成随机推分曲目 {'(当前不可用)' if not is_song_tags_available() else ''}\n"
-        f".import [divingfish] <qr_code> 导入游玩次数或同步到水鱼 {'当前不可用' if not config.enable_arcade_provider else ''}\n"
-        f"{'.ticket <qr_code> 发送六倍票\n' if config.enable_arcade_write else ''}"
-        f"{'.logout <qr_code> 尝试强制登出\n' if config.enable_arcade_write else ''}"
-        f"{'.unlock <qr_code> 解锁新框紫铺\n' if config.enable_arcade_write else ''}"
-        f"{'.give <类型> <物品ID> <qr_code> 发放收藏品\n' if config.enable_arcade_write else ''}"
-        f"{'.map <地图ID|名称> <qr_code> 跑图\n' if config.enable_arcade_write else ''}"
-        "--- 中二节奏 ---\n"
-        ".chu help 获取中二相关指令列表\n"
-        ".chu b30 获取玩家 Best 30\n"
-        ".chu r50 获取玩家 Recent 50\n"
-        ".chu ap30 获取玩家 ALL PERFECT 30\n"
-        ".chu minfo <乐曲ID> 获取乐曲信息\n"
-        ".chu random 随机获取一首乐曲\n"
-        ".chu score <乐曲ID|曲名> 获取单曲游玩情况\n"
-        ".chu scorelist [等级] [页码] 获取成绩列表\n\n"
-        "--- 排卡 ---\n"
-        ".排卡 帮助 查看排卡店铺管理与趋势预测指令\n"
-        "几卡 / <店铺别名>几卡 查询当前排卡\n"
-        "<店铺别名><数量>卡 上报排卡，如 舞萌3卡\n\n"
-        "--- 店铺查询 ---\n"
-        ".location-mai list [num] 列出前 num 个舞萌店铺\n"
-        ".location-mai search <name> 搜索舞萌店铺\n"
-        ".location-mai subscribe <keyword> [group_id] 订阅舞萌店铺变动提醒\n"
-        ".location-mai unsubscribe <keyword> 取消订阅舞萌店铺变动提醒\n"
-        ".location-mai subs 查看当前已订阅的舞萌店铺关键词\n"
-        ".location-mai sync [管理员]重新同步店铺列表\n"
-        ".location-chu list [num] 列出前 num 个中二店铺\n"
-        ".location-chu search <name> 搜索中二店铺\n"
-        ".location-chu subscribe <keyword> [group_id] 订阅中二店铺变动提醒\n"
-        ".location-chu unsubscribe <keyword> 取消订阅中二店铺变动提醒\n"
-        ".location-chu subs 查看当前已订阅的中二店铺关键词\n"
-        ".location-chu sync [管理员]重新同步店铺列表"
-    )
+    try:
+        pic = await render_help(sections)
+    except Exception as exc:
+        logger.warning(f"渲染帮助图失败，回退为文本: {exc}")
+        await _send_message(user_id, build_help_text(sections), finish=True)
+        return
 
-    await _send_message(user_id, help_text, finish=True)
+    await _send_message(user_id, "", images=[pic], finish=True)
 
 
 @alconna_bind.assign("lxns")
@@ -1361,21 +1329,39 @@ async def handle_qr_code_import(
     await handle_import_play_count(event, db_session, qr_code_match)
 
 
+_QUEUE_HELP_ENTRIES: list[tuple[str, str]] = [
+    (".排卡 列表", "查看本群排卡店铺"),
+    (".排卡 添加 <店铺名>", "添加店铺（默认营业时间 10:00-23:00）"),
+    (".排卡 改名 <店铺名> <新名称>", "修改店铺名称"),
+    (".排卡 删除 <店铺名>", "删除店铺及其报卡记录"),
+    (".排卡 使用 <店铺名>", "设为默认店铺"),
+    (".排卡 别名 <店铺名> <别名>", "添加店铺别名"),
+    (".排卡 营业时间 <店铺名> <开始> <结束>", "设置营业时间，如 10:00 23:00"),
+    (".排卡 机台 <店铺名> <类型> <数量>", "设置机台类型与数量，数量为 0 时移除"),
+    (".排卡 信息 <店铺名>", "查看店铺配置与当前排卡"),
+    (".排卡 报卡 <店铺名> <数量>", "上报排卡数量"),
+    (".排卡 查卡 [店铺名]", "查询排卡"),
+    (".排卡 预测 [店铺名]", "查看基于历史报卡的排卡趋势预测"),
+]
+"""排卡子动作在 handler 里手动解析，这里用结构化条目同时供文本帮助与帮助图使用。"""
+
+_QUEUE_HELP_FOOTER = "快捷报卡示例：舞萌3卡、舞萌+1卡、舞萌-1卡；快捷查卡示例：几卡、舞萌几卡"
+
 _QUEUE_HELP_TEXT = (
     "排卡帮助:\n"
-    ".排卡 列表 查看本群排卡店铺\n"
-    ".排卡 添加 <店铺名> 添加店铺（默认营业时间 10:00-23:00）\n"
-    ".排卡 改名 <店铺名> <新名称> 修改店铺名称\n"
-    ".排卡 删除 <店铺名> 删除店铺及其报卡记录\n"
-    ".排卡 使用 <店铺名> 设为默认店铺\n"
-    ".排卡 别名 <店铺名> <别名> 添加店铺别名\n"
-    ".排卡 营业时间 <店铺名> <开始> <结束> 设置营业时间，如 10:00 23:00\n"
-    ".排卡 机台 <店铺名> <类型> <数量> 设置机台类型与数量，数量为 0 时移除\n"
-    ".排卡 信息 <店铺名> 查看店铺配置与当前排卡\n"
-    ".排卡 报卡 <店铺名> <数量> 上报排卡数量，也可直接发送 <店铺别名><数量>卡\n"
-    ".排卡 查卡 [店铺名] 查询排卡，也可直接发送 几卡 或 <店铺别名>几卡\n"
-    ".排卡 预测 [店铺名] 查看基于历史报卡的排卡趋势预测\n"
-    "快捷报卡示例：舞萌3卡、舞萌+1卡、舞萌-1卡；快捷查卡示例：几卡、舞萌几卡"
+    + "\n".join(f"{usage} {description}" for usage, description in _QUEUE_HELP_ENTRIES)
+    + "\n"
+    + _QUEUE_HELP_FOOTER
+)
+
+register_command_entries("排卡", _QUEUE_HELP_ENTRIES)
+register_help_section(
+    "快捷触发",
+    [
+        ("几卡 / <店铺别名>几卡", "查询当前排卡"),
+        ("<店铺别名><数量>卡", "上报排卡，如 舞萌3卡、舞萌+1卡"),
+        ("发送二维码图片", "自动导入游玩次数或同步成绩到已绑定的查分器", "需启用机台源"),
+    ],
 )
 
 _QUEUE_FORECAST_DISCLAIMER = "⚠️ 预测仅供参考；店铺活动、机台更新等特殊情况可能导致偏差，实际以现场为准。"
@@ -2828,23 +2814,20 @@ async def handle_scorelist(
 @alconna_mai.assign("help")
 async def handle_mai_help(event: Event):
     user_id = event.get_user_id()
+    sections = build_help_sections(root="mai")
 
-    msg = (
-        "--- 舞萌 DX 子指令菜单 ---\n"
-        ".mai help 获取舞萌指令列表"
-        ".mai b50 获取玩家 Best 50\n"
-        ".mai ap50 获取玩家 ALL PERFECT 50\n"
-        ".mai r50 获取玩家 Recent 50 (需绑定落雪查分器)\n"
-        ".mai n50 获取玩家拟合系数 Top-50\n"
-        f".mai pc50 生成玩家游玩次数 Top50 （{'当前不可用' if not config.enable_arcade_provider else '需通过 `.import` 导入游戏成绩'})\n"
-        ".mai chart <乐曲ID> 下载谱面并打包为 adx\n"
-        ".mai minfo <乐曲ID/别名> 获取乐曲信息\n"
-        ".mai score <乐曲ID/别名> 获取单曲游玩情况\n"
-        ".mai scorelist <level|ach|diff> [页码] 获取指定条件的成绩列表\n"
-        ".mai random 随机获取一首乐曲（可选难度、等级、定数）\n"
-    )
+    try:
+        pic = await render_help(
+            sections,
+            title="舞萌 DX 子指令",
+            subtitle="使用 .mai <子指令> 调用，b50 / minfo 等也可以直接作为命令发送",
+        )
+    except Exception as exc:
+        logger.warning(f"渲染舞萌帮助图失败，回退为文本: {exc}")
+        await _send_message(user_id, build_help_text(sections), finish=True)
+        return
 
-    await _send_message(user_id, msg, finish=True)
+    await _send_message(user_id, "", images=[pic], finish=True)
 
 
 @alconna_mai.assign("$main")
@@ -3467,6 +3450,25 @@ async def _get_chu_params(
 
     assert bind_info and bind_info.chu_friend_code
     return LXNSChuParams(friend_code=int(bind_info.chu_friend_code), qq=user_id, user_key=bind_info.lxns_api_key)
+
+
+@alconna_chu.assign("help")
+async def handle_chu_help(event: Event):
+    user_id = event.get_user_id()
+    sections = build_help_sections(root="chu")
+
+    try:
+        pic = await render_help(
+            sections,
+            title="中二节奏子指令",
+            subtitle="使用 .chu <子指令> 调用，成绩查询需绑定落雪查分器",
+        )
+    except Exception as exc:
+        logger.warning(f"渲染中二帮助图失败，回退为文本: {exc}")
+        await _send_message(user_id, build_help_text(sections), finish=True)
+        return
+
+    await _send_message(user_id, "", images=[pic], finish=True)
 
 
 @alconna_chu.assign("b30")
