@@ -125,7 +125,7 @@ async def run_extent_force_logout(qr_code: str, user_id: str | None = None) -> N
 
 async def get_maistatus(
     *,
-    title_ver: str = "1.51",
+    title_ver: str = "1.60",
     initialize_payload: Optional[str] = None,
     timeout_seconds: float = 20.0,
 ) -> str:

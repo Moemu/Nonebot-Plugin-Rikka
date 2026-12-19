@@ -48,7 +48,7 @@ def get_players_n50(scores: list[PlayerMaiScore]) -> PlayerMaiB50:
     """
     获得玩家的拟合50
     """
-    current_version = list(MAI_VERSION_MAP.keys())[-1]
+    current_version = max(MAI_VERSION_MAP)
     previous_version_scores: list[PlayerMaiScore] = []
     current_version_scores: list[PlayerMaiScore] = []
 

@@ -19,12 +19,12 @@ DX_STAR_THRESHOLDS: tuple[float, ...] = (0.85, 0.90, 0.93, 0.95, 0.97)
 
 
 def get_current_mai_version() -> int:
-    """返回当前国服主版本号（5位整数格式，如 25500 对应 舞萌DX 2026）。"""
+    """返回当前国服主版本号（5位整数格式，如 26000 对应 舞萌DX 2027）。"""
     return max(MAI_VERSION_MAP.keys()) * 100
 
 
 def parse_version_code(version: int | str | None, fallback: int = 0) -> int:
-    """将曲目或谱面版本号标准化为 5 位整数（例如 255 -> 25500, '25500' -> 25500）。"""
+    """将曲目或谱面版本号标准化为 5 位整数（例如 260 -> 26000, '26000' -> 26000）。"""
     if version is None or version == "":
         return fallback
     try:
@@ -298,7 +298,7 @@ async def attach_play_counts(
 class RatingTrendPoint:
     """某一天的 DX Rating；``standard`` / ``dx`` 分别是旧版本、现版本谱面的合计（即 B35 / B15）。
 
-    ``version`` 是这条记录所属的游戏版本号（如 25500），用于在趋势图上按版本区分颜色。
+    ``version`` 是这条记录所属的游戏版本号（如 26000），用于在趋势图上按版本区分颜色。
     """
 
     day: date
