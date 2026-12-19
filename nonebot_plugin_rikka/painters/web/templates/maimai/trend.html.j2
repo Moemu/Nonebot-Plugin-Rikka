@@ -1,0 +1,46 @@
+{% extends "base.html.j2" %}
+{% import "components.html.j2" as ui %}
+
+{#
+  舞萌 DX Rating 趋势。
+
+  - 横轴是真实时间，纵轴刻度自适应；曲线先按时间做高斯平滑再单调三次插值，是平滑的趋势线，
+    只保证首末值是真实 Rating（Banner 里的数值与峰值都取自原始数据）；
+  - 横轴是真实时间，纵轴刻度自适应；曲线先按时间做高斯平滑再单调三次插值，是平滑的趋势线，
+    只保证首末值是真实 Rating（Banner 里的数值与峰值都取自原始数据）；
+  - 颜色即游戏版本：合计线（简版连同下方区域）按版本换色，版本之间在相邻两点的中点处切换；
+    窗口内有多个版本时图例按时间先后列出版本；
+  - 主曲线是 DX Rating 合计；detailed 模式把旧版本 / 新版本谱面堆叠成面积，顶边即合计线
+    （旧版本谱面 + 新版本谱面 = 合计）。
+#}
+
+{% block content %}
+{{ ui.mai_banner(player) }}
+
+<section class="flex flex-col gap-2.5">
+  {{ ui.section_header("RATING TREND", stats) }}
+  <div class="rounded-xl border border-line bg-card px-6 py-5 shadow-[0_2px_0_rgba(23,22,30,0.05)]">
+    {% if detailed or chart.legend %}
+    <div class="mb-4 flex items-center gap-6 text-[13px] leading-none text-ink-2">
+      {# 颜色即游戏版本：按时间先后列出窗口内的版本 #}
+      {% for color, label in chart.legend %}
+      <span class="inline-flex items-center gap-2">
+        <span class="h-[3px] w-[18px] rounded-full" style="background: {{ color }}"></span>{{ label }}
+      </span>
+      {% endfor %}
+      {% if detailed %}
+      {# 合计线只有一种颜色时才需要单独说明；蓝 / 黄色带说明新旧版本谱面 #}
+      {% for key, label in ([("total", "DX RATING")] if not chart.legend else []) + [("standard", "旧版本谱面"), ("dx", "新版本谱面")] %}
+      <span class="inline-flex items-center gap-2">
+        <span class="h-[3px] w-[18px] rounded-full" style="background: {{ ui.TREND_COLORS[key] }}"></span>{{ label }}
+      </span>
+      {% endfor %}
+      {% endif %}
+    </div>
+    {% endif %}
+    {{ ui.line_chart(chart) }}
+  </div>
+</section>
+
+{{ ui.footer(mark, credit, repo, source_time) }}
+{% endblock %}

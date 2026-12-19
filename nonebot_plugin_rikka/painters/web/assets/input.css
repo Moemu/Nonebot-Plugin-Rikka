@@ -1,0 +1,19 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    @apply m-0 bg-paper font-main text-ink antialiased;
+  }
+  img {
+    @apply block;
+  }
+}
+
+@layer components {
+  /* 数字统一等宽，同列卡片的达成率 / 分数上下对齐 */
+  .num {
+    @apply font-num tabular-nums;
+  }
+}

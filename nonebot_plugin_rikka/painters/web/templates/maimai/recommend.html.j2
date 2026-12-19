@@ -1,0 +1,54 @@
+{% extends "base.html.j2" %}
+{% import "components.html.j2" as ui %}
+
+{#
+  舞萌推分推荐：旧版本谱面 / 新版本谱面两区，各随机至多 10 首（满额时正好两整行）。
+
+  - 卡片沿用 Best 50 的难度色壳，大号数字是「打到即可超过 B50 底线」的目标达成率；
+  - 第三行是当前达成率（未游玩显示「未游玩」），底栏是谱面定数（拟合定数）与目标 Rating（相对底线的增量）。
+#}
+
+{% macro recommend_card(c) %}
+<article class="flex gap-2.5 rounded-lg border border-l-[4px] p-2.5 {{ ui.DIFF_CARD[c.diff_key] }} shadow-[0_2px_0_rgba(23,22,30,0.05)]">
+  <div class="flex w-[72px] shrink-0 flex-col justify-between gap-1.5">
+    {{ ui.cover(c.cover, "h-[72px] w-[72px]") }}
+    <div class="flex h-[18px] items-center justify-between">
+      <span class="num text-[11px] leading-[18px] {{ ui.DIFF_INK[c.diff_key] }}">{{ c.song_id }}</span>
+      {{ ui.badge(c.kind_style, c.kind) }}
+    </div>
+  </div>
+  <div class="flex min-w-0 flex-1 flex-col justify-between">
+    <div class="truncate text-[13px] leading-[17px] text-ink">{{ c.title }}</div>
+    <div class="num whitespace-nowrap text-[27px] leading-[30px] tracking-[-0.02em] text-ink">{{ c.target }}%</div>
+    <div class="num text-[13px] leading-[16px]">
+      {% if c.current %}
+      <span class="text-ink-3">NOW</span> <span class="text-ink-2">{{ c.current }}%</span>
+      {% else %}
+      <span class="text-ink-3">未游玩</span>
+      {% endif %}
+    </div>
+    <div class="num flex h-[18px] items-center justify-between text-[13px] leading-[16px]">
+      <span><span class="{{ ui.DIFF_INK[c.diff_key] }}">{{ c.level }}</span> <span class="text-ink-3">({{ c.fit }})</span></span>
+      <span><span class="text-ink">{{ c.rating }}</span> <span class="{{ ui.DIFF_INK[c.diff_key] }}">+{{ c.gain }}</span></span>
+    </div>
+  </div>
+</article>
+{% endmacro %}
+
+{% block content %}
+{{ ui.mai_banner(player) }}
+
+{% for s in sections %}
+<section class="flex flex-col gap-2.5">
+  {{ ui.section_header(s.title, s.stats) }}
+  <div class="grid grid-cols-5 gap-2.5">
+    {% for c in s.cards %}{{ recommend_card(c) }}{% endfor %}
+    {% if not s.cards %}
+    <div class="col-span-full flex h-[48px] items-center justify-center rounded-lg border border-l-[4px] border-line bg-card text-[13px] leading-none text-ink-3 shadow-[0_2px_0_rgba(23,22,30,0.05)]">暂无推荐曲目</div>
+    {% endif %}
+  </div>
+</section>
+{% endfor %}
+
+{{ ui.footer(mark, credit, repo, source_time) }}
+{% endblock %}

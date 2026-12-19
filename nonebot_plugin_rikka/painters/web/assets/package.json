@@ -1,0 +1,11 @@
+{
+  "name": "rikka-score-styles",
+  "private": true,
+  "description": "Tailwind build for Rikka score images. Output score.css is committed; Node is only needed when editing styles.",
+  "scripts": {
+    "build": "tailwindcss -i input.css -o score.css --minify"
+  },
+  "devDependencies": {
+    "tailwindcss": "3.4.17"
+  }
+}

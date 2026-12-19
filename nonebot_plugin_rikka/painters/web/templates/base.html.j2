@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+{% for family, url in fonts %}
+/* 字体文件本身已是 Bold / SemiBold 字重，声明 100 900 防止浏览器叠加伪粗体描边导致缩小后糊成一团 */
+@font-face { font-family: "{{ family }}"; src: url("{{ url }}"); font-weight: 100 900; font-display: block; }
+{% endfor %}
+</style>
+<style>{{ css | safe }}</style>
+</head>
+<body>
+<main class="flex flex-col gap-5 bg-paper px-8 pb-6 pt-7" style="width: {{ width }}px{% if min_height %}; min-height: {{ min_height }}px{% endif %}">
+  {% block content %}{% endblock %}
+</main>
+</body>
+</html>

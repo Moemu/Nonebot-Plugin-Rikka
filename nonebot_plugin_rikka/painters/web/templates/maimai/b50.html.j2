@@ -1,0 +1,58 @@
+{% extends "base.html.j2" %}
+{% import "components.html.j2" as ui %}
+
+{#
+  舞萌 Best 50。
+
+  - Banner 复用 ``ui.mai_banner``（与推分推荐共用）：左部姓名框按基线纵向排布
+    （Rating + 段位 → 姓名白框 → 按等级着色的称号条），右部是三等分英文标签与放大后的核心组成数值
+    （BEST 35 / BEST 15 / AVG CONST）；
+  - 页面底部的成分分析区块是可选的，只在调用方传入 ``analysis`` 时出现：
+    ``.b50`` 用页面这 50 张谱统计，其余指令不带。
+#}
+
+{% macro score_card(c) %}
+<article class="flex gap-2.5 rounded-lg border border-l-[4px] p-2.5 {{ ui.DIFF_CARD[c.diff_key] }} shadow-[0_2px_0_rgba(23,22,30,0.05)]">
+  <div class="flex w-[72px] shrink-0 flex-col justify-between gap-1.5">
+    {{ ui.cover(c.cover, "h-[72px] w-[72px]") }}
+    <div class="flex h-[18px] items-center justify-between">
+      <span class="num text-[11px] leading-[18px] {{ ui.DIFF_INK[c.diff_key] }}">{{ c.song_id }}</span>
+      {{ ui.badge(c.kind_style, c.kind) }}
+    </div>
+  </div>
+  <div class="flex min-w-0 flex-1 flex-col justify-between">
+    <div class="flex items-center gap-1.5 text-[13px] leading-[17px]">
+      <span class="min-w-0 flex-1 truncate text-ink">{{ c.title }}</span>
+      {% if c.play_count %}<span class="num shrink-0 text-ink-3">PC {{ c.play_count }}</span>{% endif %}
+    </div>
+    <div class="num whitespace-nowrap text-[27px] leading-[30px] tracking-[-0.02em] text-ink">{{ c.achievements }}%</div>
+    <div class="num flex items-center justify-between text-[13px] leading-[16px]">
+      <span><span class="{{ ui.DIFF_INK[c.diff_key] }}">{{ c.level }}</span> <span class="text-ink-3">→</span> <span class="text-ink">{{ c.rating }}</span></span>
+      <span class="text-ink-2">{{ c.dx_score }}</span>
+    </div>
+    <div class="flex h-[18px] items-center gap-1">
+      {% for style_key, text in c.badges %}{{ ui.badge(style_key, text) }}{% endfor %}
+      <span class="flex-1"></span>
+      {{ ui.dx_stars(c.stars) }}
+    </div>
+  </div>
+</article>
+{% endmacro %}
+
+{% block content %}
+{{ ui.mai_banner(player) }}
+
+{% for s in sections %}
+<section class="flex flex-col gap-2.5">
+  {{ ui.section_header(s.title, s.stats) }}
+  <div class="grid grid-cols-5 gap-2.5">
+    {% for c in s.cards %}{{ score_card(c) }}{% endfor %}
+  </div>
+</section>
+{% endfor %}
+
+{% if analysis %}
+{{ ui.analysis_section(analysis) }}
+{% endif %}
+{{ ui.footer(mark, credit, repo, source_time) }}
+{% endblock %}

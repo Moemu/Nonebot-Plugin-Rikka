@@ -1,0 +1,16 @@
+{% extends "base.html.j2" %}
+{% import "components.html.j2" as ui %}
+
+{#
+  舞萌 DX 独立成分分析卡（.analysis，基于 B100 成绩统计）。
+
+  复用 ``ui.mai_banner``、``ui.analysis_section`` 与 ``ui.footer``，与 B50 / Trend 保持一致的浅色扁平风格。
+#}
+
+{% block content %}
+{{ ui.mai_banner(player) }}
+
+{{ ui.analysis_section(analysis) }}
+
+{{ ui.footer(mark, credit, repo, source_time) }}
+{% endblock %}

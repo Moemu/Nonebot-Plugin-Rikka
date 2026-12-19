@@ -1,0 +1,89 @@
+{% extends "base.html.j2" %}
+{% import "components.html.j2" as ui %}
+
+{#
+  中二节奏 Best 30 + Selection 10 + New 20。
+
+  - 名牌框按中二基线顺序排布：顶栏等级色称号条 → 中栏等级与昵称 → 底栏段位色 Rating；
+  - 右侧面板与舞萌统一：全英文标签 + 三等分放大数值（OVER POWER / AVG CONST / PLAY COUNT）。
+#}
+
+{% macro score_card(c) %}
+<article class="flex gap-2.5 rounded-lg border border-l-[4px] p-2.5 {{ ui.DIFF_CARD[c.diff_key] }} shadow-[0_2px_0_rgba(23,22,30,0.05)]">
+  <div class="flex w-[70px] shrink-0 flex-col justify-between gap-1.5">
+    {{ ui.cover(c.cover, "h-[70px] w-[70px]") }}
+    <div class="num flex h-[18px] items-center justify-between text-[11px] leading-[18px]">
+      <span class="text-ink">#{{ c.index }}</span>
+      <span class="{{ ui.DIFF_INK[c.diff_key] }}">{{ c.song_id }}</span>
+    </div>
+  </div>
+  <div class="flex min-w-0 flex-1 flex-col justify-between">
+    <div class="truncate text-[13px] leading-[17px] text-ink">{{ c.title }}</div>
+    <div class="num whitespace-nowrap text-[25px] leading-[28px] tracking-[-0.02em] text-ink">{{ c.score }}</div>
+    <div class="num text-[13px] leading-[16px]">
+      <span class="{{ ui.DIFF_INK[c.diff_key] }}">{{ c.level }}</span> <span class="text-ink-3">→</span> <span class="text-ink">{{ c.rating }}</span>
+    </div>
+    <div class="flex h-[18px] items-center gap-1">
+      {% for style_key, text in c.badges %}{{ ui.badge(style_key, text) }}{% endfor %}
+    </div>
+  </div>
+</article>
+{% endmacro %}
+
+{% block content %}
+<header class="flex items-stretch gap-4">
+  {# ── 左部：名牌框（640×136，按中二基线排布：等级色称号 → Lv+昵称 → Rating） ── #}
+  <div class="relative h-[136px] w-[640px] shrink-0 overflow-hidden rounded-xl bg-[linear-gradient(125deg,#F8F8FC_0%,#ECEAF6_55%,#E2DFF2_100%)] ring-2 ring-ink shadow-[0_3px_0_#17161E]">
+    {% if player.plate %}
+    <img class="absolute inset-0 h-full w-full object-cover" src="{{ player.plate }}" alt="">
+    {% else %}
+    <div class="absolute right-8 top-1/2 flex -translate-y-1/2 items-center gap-3.5 opacity-35">
+      <span class="h-3.5 w-3.5 rotate-45 bg-ink-3"></span>
+      <span class="h-5 w-5 rotate-45 bg-rose"></span>
+      <span class="h-3.5 w-3.5 rotate-45 bg-ink-3"></span>
+    </div>
+    {% endif %}
+    <div class="absolute left-3 top-3">
+      {{ ui.cover(player.character, "h-[112px] w-[112px] rounded-lg ring-2 ring-white shadow-[0_2px_6px_rgba(0,0,0,0.22)]") }}
+    </div>
+    <div class="absolute bottom-3 left-[138px] top-3 flex w-[282px] flex-col justify-center gap-2">
+      {% if player.trophy %}
+      <div class="flex h-[24px] w-full items-center justify-center rounded-[4px] px-3 text-[12px] leading-none shadow-sm {{ ui.TROPHY_BAR.get(player.trophy.color, ui.TROPHY_BAR.normal) }}">
+        <span class="truncate">{{ player.trophy.name }}</span>
+      </div>
+      {% endif %}
+      <div class="flex h-[42px] w-full items-center gap-2.5 rounded-[6px] bg-white/95 px-3.5 text-[21px] leading-normal text-ink ring-1 ring-black/15 shadow-sm">
+        <span class="num shrink-0 text-ink-2">Lv.{{ player.level }}</span>
+        <h1 class="min-w-0 flex-1 truncate tracking-[-0.01em]">{{ player.name }}</h1>
+      </div>
+      <div class="flex items-center">
+        <span class="num inline-flex h-[28px] items-center gap-2 rounded-[5px] px-3 text-[13.5px] leading-none shadow-sm {{ ui.RATING_PILL[player.tier_key] }}">
+          <span class="tracking-wide opacity-80">RATING</span>
+          <span>{{ player.rating }}</span>
+        </span>
+      </div>
+    </div>
+  </div>
+
+  {# ── 右部：三等分全英文标签与放大后的核心数值 ── #}
+  <div class="grid min-w-0 flex-1 grid-cols-3 items-center divide-x divide-line-soft rounded-xl border border-line bg-card px-7 py-5 shadow-[0_2px_0_rgba(23,22,30,0.05)]">
+    {% for label, value in player.metrics %}
+    <div class="flex flex-col gap-2.5 {{ '' if loop.first else 'pl-6' }} {{ '' if loop.last else 'pr-4' }}">
+      <span class="num text-[13px] leading-none tracking-[0.06em] text-ink-3">{{ label }}</span>
+      <span class="num text-[34px] leading-none tracking-[-0.02em] text-ink">{{ value }}</span>
+    </div>
+    {% endfor %}
+  </div>
+</header>
+
+{% for s in sections %}
+<section class="flex flex-col gap-2.5">
+  {{ ui.section_header(s.title, s.stats) }}
+  <div class="grid grid-cols-5 gap-2.5">
+    {% for c in s.cards %}{{ score_card(c) }}{% endfor %}
+  </div>
+</section>
+{% endfor %}
+
+{{ ui.footer(mark, credit, repo, source_time) }}
+{% endblock %}

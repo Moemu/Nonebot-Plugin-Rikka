@@ -1,0 +1,188 @@
+{% extends "base.html.j2" %}
+{% import "components.html.j2" as ui %}
+
+{#
+  单曲详情 + 游玩成绩合并卡片（舞萌 DX 与中二节奏共用）。
+
+  视觉与信息准则：
+  - 延续 B50 / Scorelist 的浅色扁平基调、先验难度配色与统一 18px 实体标签；
+  - 信息只出现一次：头部放曲目元数据，游玩成绩放达成率/评级/Rating/DX 分，
+    物量分布放定数/拟合定数/各项物量，谱师与分数线放谱师及 SSS+~S 对应 Rating；
+  - 无数据支持的模块（无成绩、无拟合定数、无分数线、无标签、无别名）自动省略。
+#}
+
+{% block content %}
+{# ── 曲目头部信息 ── #}
+<header class="flex items-stretch gap-4">
+  <div class="h-[156px] w-[156px] shrink-0 overflow-hidden rounded-xl bg-card ring-2 ring-ink shadow-[0_3px_0_#17161E]">
+    {% if song.cover %}
+    <img class="h-full w-full object-cover" src="{{ song.cover }}" alt="">
+    {% else %}
+    <div class="flex h-full w-full items-center justify-center bg-white/80">
+      <span class="h-4 w-4 rotate-45 bg-line"></span>
+    </div>
+    {% endif %}
+  </div>
+
+  <div class="flex min-w-0 flex-1 flex-col justify-between rounded-xl border border-line bg-card px-6 py-4 shadow-[0_2px_0_rgba(23,22,30,0.05)]">
+    <div class="flex flex-col gap-1.5">
+      <div class="flex items-center gap-1.5">
+        {% for style_key, text in song.badges %}{{ ui.badge(style_key, text) }}{% endfor %}
+      </div>
+      <h1 class="truncate text-[24px] leading-[31px] tracking-[-0.01em] text-ink">{{ song.title }}</h1>
+      <div class="flex items-center gap-3 text-[13.5px] leading-[18px] text-ink-2">
+        <span class="truncate">{{ song.artist }}</span>
+        {% if song.subtitle %}
+        <span class="text-ink-3">·</span>
+        <span class="truncate text-ink-3">{{ song.subtitle }}</span>
+        {% endif %}
+      </div>
+    </div>
+
+    <div class="grid grid-cols-3 items-center divide-x divide-line-soft border-t border-line-soft pt-3">
+      {% for label, value in song.metrics %}
+      <div class="flex flex-col gap-1 {{ '' if loop.first else 'pl-5' }} {{ '' if loop.last else 'pr-3' }}">
+        <span class="num text-[11px] leading-none tracking-[0.06em] text-ink-3">{{ label }}</span>
+        <span class="truncate text-[17px] leading-[21px] text-ink tabular-nums">{{ value }}</span>
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+</header>
+
+{# ── 游玩成绩（仅在查询了成绩时展示） ── #}
+{% if score_rows %}
+<section class="flex flex-col gap-2.5">
+  {{ ui.section_header("游玩成绩", score_stats) }}
+  <div class="flex flex-col gap-2">
+    {% for r in score_rows %}
+    {% if r.played %}
+    <article class="flex h-[54px] items-center gap-4 rounded-lg border border-l-[4px] px-4 {{ ui.DIFF_CARD[r.diff_key] }} shadow-[0_2px_0_rgba(23,22,30,0.05)]">
+      <div class="num w-[176px] shrink-0 whitespace-nowrap text-[26px] leading-none tracking-[-0.02em] text-ink">{{ r.primary }}</div>
+      <div class="flex items-center gap-1.5">
+        {% for style_key, text in r.badges %}{{ ui.badge(style_key, text) }}{% endfor %}
+      </div>
+      <span class="flex-1"></span>
+      <div class="num flex items-center gap-4 text-[13.5px] leading-none">
+        {% if r.rating is not none %}
+        <span class="inline-flex w-[96px] shrink-0 items-center gap-1.5">
+          <span class="text-ink-3">RATING</span>
+          <span class="text-ink">{{ r.rating }}</span>
+        </span>
+        {% endif %}
+        {% if r.dx_score %}
+        <span class="inline-flex w-[164px] shrink-0 items-center gap-1.5">
+          <span class="text-ink-3">DX</span>
+          <span class="text-ink-2">{{ r.dx_score }}</span>
+          {{ ui.dx_stars(r.stars) }}
+        </span>
+        {% endif %}
+        {% if r.has_pc_col %}
+        <span class="inline-flex w-[54px] shrink-0 items-center gap-1.5">
+          <span class="text-ink-3">PC</span>
+          <span class="{{ 'text-ink-2' if r.play_count else 'text-ink-3' }}">{{ r.play_count or '-' }}</span>
+        </span>
+        {% endif %}
+      </div>
+    </article>
+    {% else %}
+    <article class="flex h-[40px] items-center justify-between rounded-lg border border-l-[4px] px-4 {{ ui.DIFF_CARD[r.diff_key] }} opacity-80">
+      <span class="text-[13px] leading-none text-ink-3">未游玩</span>
+      <span class="h-[6px] w-[6px] rotate-45 {{ ui.DIFF_DOT[r.diff_key] }} opacity-60"></span>
+    </article>
+    {% endif %}
+    {% endfor %}
+  </div>
+</section>
+{% endif %}
+
+{# ── 物量分布 ── #}
+{% if note_rows %}
+<section class="flex flex-col gap-2.5">
+  {{ ui.section_header("物量分布", []) }}
+  <div class="overflow-hidden rounded-xl border border-line bg-card shadow-[0_2px_0_rgba(23,22,30,0.05)]">
+    {% set grid_cls = "grid-cols-[128px_repeat(7,minmax(0,1fr))]" if has_fit else "grid-cols-[136px_repeat(6,minmax(0,1fr))]" %}
+    <div class="grid {{ grid_cls }} h-[36px] items-center border-b border-line-soft bg-[#F4F4FA] px-5 text-[12px] leading-none text-ink-3">
+      <span>定数</span>
+      {% if has_fit %}<span class="text-center">拟合定数</span>{% endif %}
+      {% for col in note_columns %}
+      <span class="num text-center tracking-[0.04em]">{{ col }}</span>
+      {% endfor %}
+    </div>
+    <div>
+      {% for r in note_rows %}
+      <div class="grid {{ grid_cls }} h-[42px] items-center border-l-[4px] px-5 {{ '' if loop.first else 'border-t border-t-line-soft' }} {{ ui.DIFF_SPINE[r.diff_key] }}">
+        <div class="flex items-center gap-2.5">
+          <span class="h-[7px] w-[7px] shrink-0 rotate-45 {{ ui.DIFF_DOT[r.diff_key] }}"></span>
+          <span class="num text-[15px] leading-none {{ ui.DIFF_INK[r.diff_key] }}">{{ r.constant }}</span>
+        </div>
+        {% if has_fit %}
+        <span class="num text-center text-[14px] leading-none text-ink-2">{{ r.fit }}</span>
+        {% endif %}
+        {% for val in r.notes %}
+        <span class="num text-center text-[14px] leading-none {{ 'text-ink' if loop.first else ('text-ink-3' if val == '-' else 'text-ink-2') }}">{{ val }}</span>
+        {% endfor %}
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+</section>
+{% endif %}
+
+{# ── 谱师与分数线 ── #}
+{% if threshold_rows %}
+<section class="flex flex-col gap-2.5">
+  {{ ui.section_header("谱师与分数线", []) }}
+  <div class="overflow-hidden rounded-xl border border-line bg-card shadow-[0_2px_0_rgba(23,22,30,0.05)]">
+    <div class="grid grid-cols-[224px_repeat(6,minmax(0,1fr))] h-[38px] items-center border-b border-line-soft bg-[#F4F4FA] px-5">
+      <span class="num text-[12px] leading-none tracking-[0.06em] text-ink-3">CHARTER</span>
+      {% for style_key, label in threshold_headers %}
+      <div class="flex justify-center">{{ ui.badge(style_key, label) }}</div>
+      {% endfor %}
+    </div>
+    <div>
+      {% for r in threshold_rows %}
+      <div class="grid grid-cols-[224px_repeat(6,minmax(0,1fr))] h-[42px] items-center border-l-[4px] px-5 {{ '' if loop.first else 'border-t border-t-line-soft' }} {{ ui.DIFF_SPINE[r.diff_key] }}">
+        <div class="flex min-w-0 items-center gap-2.5 pr-4">
+          <span class="h-[7px] w-[7px] shrink-0 rotate-45 {{ ui.DIFF_DOT[r.diff_key] }}"></span>
+          <span class="truncate text-[13.5px] leading-[18px] text-ink">{{ r.charter }}</span>
+        </div>
+        {% for val in r.ratings %}
+        <span class="num text-center text-[14px] leading-none text-ink">{{ val }}</span>
+        {% endfor %}
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+</section>
+{% endif %}
+
+{# ── 谱面标签 ── #}
+{% if tags %}
+<section class="flex flex-col gap-2.5">
+  {{ ui.section_header("谱面标签", []) }}
+  <div class="flex flex-wrap gap-2 rounded-xl border border-line bg-card px-4 py-3.5 shadow-[0_2px_0_rgba(23,22,30,0.05)]">
+    {% for t in tags %}
+    <span class="inline-flex h-[26px] items-center gap-2 rounded-[4px] bg-[#F4F4FA] px-2.5 text-[12.5px] leading-none text-ink ring-1 ring-inset ring-line-soft">
+      <span class="h-[6px] w-[6px] rotate-45 {{ ui.DIFF_DOT[t.diff_key] }}"></span>
+      <span>{{ t.name }}</span>
+    </span>
+    {% endfor %}
+  </div>
+</section>
+{% endif %}
+
+{# ── 乐曲别名 ── #}
+{% if aliases %}
+<section class="flex flex-col gap-2.5">
+  {{ ui.section_header("乐曲别名", []) }}
+  <div class="flex flex-wrap gap-2 rounded-xl border border-line bg-card px-4 py-3.5 shadow-[0_2px_0_rgba(23,22,30,0.05)]">
+    {% for alias in aliases %}
+    <span class="inline-flex h-[26px] items-center rounded-[4px] bg-[#F4F4FA] px-2.5 text-[12.5px] leading-none text-ink ring-1 ring-inset ring-line-soft">{{ alias }}</span>
+    {% endfor %}
+  </div>
+</section>
+{% endif %}
+
+{{ ui.footer(mark, credit, repo, source_time) }}
+{% endblock %}

@@ -54,6 +54,8 @@ async def get_browser():
                 "--disable-features=IsolateOrigins",
                 "--no-first-run",
                 "--no-zygote",
+                # 成绩图是 file:// 页面，需要加载同盘的字体与封面
+                "--allow-file-access-from-files",
             ],
         )
         return _browser
