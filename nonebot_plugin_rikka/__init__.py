@@ -1,3 +1,4 @@
+import asyncio
 from pathlib import Path
 
 from nonebot import logger, require
@@ -24,20 +25,24 @@ from .database import ChuSongORM, MaiSongORM  # noqa: E402
 
 @get_driver().on_startup
 async def check_static_resource():
-    """检查静态资源文件夹是否存在"""
-    from .painters.maimai._config import FONT_DIR, PLATE_DIR
+    """初始化静态资源缓存目录，并在主字体缺失时后台自动拉取开源主字体。"""
+    from .painters.web import resolve_main_font
+    from .updater.resources import ensure_main_font
 
-    if not Path(config.static_resource_path).exists():
-        raise FileNotFoundError(f"静态资源目录不存在: {config.static_resource_path}")
+    static_root = Path(config.static_resource_path)
+    for sub in (
+        static_root / "font",
+        static_root / "mai" / "cover",
+        static_root / "mai" / "icon",
+        static_root / "mai" / "plate",
+        static_root / "chu" / "cover",
+        static_root / "chu" / "icon",
+        static_root / "chu" / "plate",
+    ):
+        sub.mkdir(parents=True, exist_ok=True)
 
-    # 测试外部资源文件已正确配置
-    if not PLATE_DIR.exists():
-        raise FileNotFoundError(
-            f"无法找到有效的舞萌静态资源文件，你可能需要下载并正确放置静态资源文件或检查相关配置: {PLATE_DIR.parent}"
-        )
-
-    if not (FONT_DIR / "ResourceHanRoundedCN-Bold.ttf").exists() and not config.scorelist_font_main:
-        raise FileExistsError("无法找到有效的字体文件，请检查静态资源目录和相关配置")
+    if resolve_main_font() is None and not config.scorelist_font_main:
+        asyncio.create_task(ensure_main_font())
 
 
 @get_driver().on_startup

@@ -13,6 +13,7 @@ from nonebot_plugin_orm import get_scoped_session
 
 from ..config import config
 from ..database import MaiSongORM
+from ..updater.resources import download_mai_jacket
 
 _activates = ["拼机", "推分", "下埋", "打新曲", "开随机段位", "打旧框"]
 
@@ -52,15 +53,26 @@ async def generate_today_fortune(user_id: str) -> UniMessage:
     # 重置随机种子
     random.seed()
 
-    # 处理乐曲信息
-    song_cover = Path(config.static_resource_path) / "mai" / "cover" / f"{lucky_song.id}.png"
+    # 处理乐曲信息：缺失时按需从落雪下载封面
+    base_id = (
+        lucky_song.id - 100000
+        if lucky_song.id > 100000
+        else (lucky_song.id - 10000 if lucky_song.id > 10000 else lucky_song.id)
+    )
+    song_cover = Path(config.static_resource_path) / "mai" / "cover" / f"{base_id}.png"
 
     if not song_cover.exists():
-        dx_song_id = lucky_song.id + 10000  # DX 版封面
-        song_cover = Path(config.static_resource_path) / "mai" / "cover" / f"{dx_song_id}.png"
-        if not song_cover.exists():
-            logger.warning(f"未找到乐曲 {lucky_song.id} 的封面图片")
-            song_cover = Path(config.static_resource_path) / "mai" / "cover" / "0.png"
+        dx_cover = Path(config.static_resource_path) / "mai" / "cover" / f"{base_id + 10000}.png"
+        if dx_cover.exists():
+            song_cover = dx_cover
+        else:
+            try:
+                await download_mai_jacket(str(base_id))
+            except Exception as exc:
+                logger.warning(f"下载乐曲 {base_id} 封面失败: {exc}")
+            if not song_cover.exists():
+                fallback_cover = Path(config.static_resource_path) / "mai" / "cover" / "0.png"
+                song_cover = fallback_cover if fallback_cover.exists() else song_cover
 
     response_difficulties_content = []
 
@@ -90,10 +102,11 @@ async def generate_today_fortune(user_id: str) -> UniMessage:
             )
             response_difficulties_content.append(f"拟合定数(DX): {fit_diffs}")
 
-    return UniMessage(
+    segments: list = [At(flag="user", target=user_id)]
+    if song_cover.exists():
+        segments.append(Image(path=song_cover))
+    segments.extend(
         [
-            At(flag="user", target=user_id),
-            Image(path=song_cover),
             _TEMPLATE.format(
                 luck_value=luck_value,
                 fortunate_activates=fortunate_activates,
@@ -103,3 +116,4 @@ async def generate_today_fortune(user_id: str) -> UniMessage:
             "\n".join(response_difficulties_content),
         ]
     )
+    return UniMessage(segments)

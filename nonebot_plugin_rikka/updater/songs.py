@@ -45,12 +45,11 @@ async def update_local_chart_file():
     _music_chart_updated = True
 
 
-if not _MUSIC_CHART_PATH.exists():
-    import asyncio
-
-    asyncio.run(update_local_chart_file())
-
-_MUSIC_CHART_DATA: "MusicChart" = json.loads(_MUSIC_CHART_PATH.read_text(encoding="utf-8"))
+_MUSIC_CHART_DATA: "MusicChart" = (
+    json.loads(_MUSIC_CHART_PATH.read_text(encoding="utf-8"))
+    if _MUSIC_CHART_PATH.exists() and _MUSIC_CHART_PATH.stat().st_size > 0
+    else {"charts": {}, "diff_data": {}}
+)
 
 
 class MusicChartInfo(TypedDict):
