@@ -7,7 +7,7 @@ from typing import Any, Iterable, Literal, Mapping, Optional, TypeVar
 
 from nonebot_plugin_orm import async_scoped_session
 
-from ...constants import MAI_VERSION_MAP
+from ...constants import MAI_RATING_NEW_VERSION
 from ...database import MaiPlayCountORM, MaiSongORM
 from ...models.song import MaiSong, SongNotes
 from ...models.song import SongDifficulty as MaiSongDifficulty
@@ -18,9 +18,9 @@ S = TypeVar("S", bound=list[PlayerMaiScore] | PlayerMaiB50)
 DX_STAR_THRESHOLDS: tuple[float, ...] = (0.85, 0.90, 0.93, 0.95, 0.97)
 
 
-def get_current_mai_version() -> int:
-    """返回当前国服主版本号（5位整数格式，如 26000 对应 舞萌DX 2027）。"""
-    return max(MAI_VERSION_MAP.keys()) * 100
+def get_current_rating_version() -> int:
+    """返回现版本谱面的版本下界（1.60 客户端 OldFlag 阈值 25500；2026 与 2027 谱面同属现版本）。"""
+    return MAI_RATING_NEW_VERSION
 
 
 def parse_version_code(version: int | str | None, fallback: int = 0) -> int:
@@ -172,7 +172,7 @@ def split_scores_by_version(
     current_version: Optional[int] = None,
 ) -> tuple[list[PlayerMaiScore], list[PlayerMaiScore]]:
     """将成绩按谱面版本划分为 (旧版本列表, 现版本列表)，自动跳过宴会场谱面。"""
-    cur_ver = current_version if current_version is not None else get_current_mai_version()
+    cur_ver = current_version if current_version is not None else get_current_rating_version()
     old_scores: list[PlayerMaiScore] = []
     new_scores: list[PlayerMaiScore] = []
 

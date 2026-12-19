@@ -26,6 +26,11 @@ MAI_VERSION_MAP = {
     260: "舞萌DX 2027",
 }
 
+# 现版本 Rating 的旧/新谱面分界（5 位整数）。
+# 1.60 客户端 UserRate..ctor: OldFlag = RomVersion < 25500 —— 25500（舞萌DX 2026）
+# 与 26000（舞萌DX 2027）的谱面都计入现版本 B15；1.65 起该阈值变为 26000。
+MAI_RATING_NEW_VERSION = 25500
+
 CHU_VERSION_MAP = {
     10000: "CHUNITHM",
     10500: "CHUNITHM PLUS",

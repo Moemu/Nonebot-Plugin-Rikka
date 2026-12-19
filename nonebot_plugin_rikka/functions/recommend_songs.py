@@ -8,7 +8,7 @@ from typing import Literal, Optional, cast
 
 from nonebot import logger
 
-from ..constants import MAI_VERSION_MAP
+from ..constants import MAI_RATING_NEW_VERSION
 from ..database.crud import MaiSongORM
 from ..models.song import MaiSong, SongDifficulty
 from ..score.maimai import PlayerMaiScore
@@ -134,8 +134,6 @@ def get_player_raise_score_songs(
     logger.debug(f"共找到 {len(total_recommended_songs)} 待定推分曲目, 筛选模式: {filter_mode}")
 
     # 筛选推荐曲目
-    current_version = sorted(MAI_VERSION_MAP.keys())[-1]
-
     recommended_songs_std: list[RecommendSong] = []
     recommended_songs_dx: list[RecommendSong] = []
     for song, difficulty in total_recommended_songs:
@@ -215,9 +213,9 @@ def get_player_raise_score_songs(
             old_achievements=current_achievements,
         )
 
-        if song.version / 100 >= current_version and recommended_song_obj not in recommended_songs_dx:
+        if song.version >= MAI_RATING_NEW_VERSION and recommended_song_obj not in recommended_songs_dx:
             recommended_songs_dx.append(recommended_song_obj)
-        elif song.version / 100 < current_version and recommended_song_obj not in recommended_songs_std:
+        elif song.version < MAI_RATING_NEW_VERSION and recommended_song_obj not in recommended_songs_std:
             recommended_songs_std.append(recommended_song_obj)
 
     logger.debug(f"筛选后, 共找到 {len(recommended_songs_std) + len(recommended_songs_dx)} 首推荐曲目")

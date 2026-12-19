@@ -1,4 +1,4 @@
-from ..constants import MAI_VERSION_MAP
+from ..constants import MAI_RATING_NEW_VERSION
 from ..database import MaiSongORM
 from ..score.maimai import PlayerMaiB50, PlayerMaiScore
 
@@ -48,7 +48,6 @@ def get_players_n50(scores: list[PlayerMaiScore]) -> PlayerMaiB50:
     """
     获得玩家的拟合50
     """
-    current_version = max(MAI_VERSION_MAP)
     previous_version_scores: list[PlayerMaiScore] = []
     current_version_scores: list[PlayerMaiScore] = []
 
@@ -66,7 +65,7 @@ def get_players_n50(scores: list[PlayerMaiScore]) -> PlayerMaiB50:
         score.song_level_value = song_diff.level_fit
         score.dx_rating = calc_dx_rating(score.song_level_value, score.achievements)
 
-        if song.version / 100 >= current_version:
+        if song.version >= MAI_RATING_NEW_VERSION:
             current_version_scores.append(score)
         else:
             previous_version_scores.append(score)
