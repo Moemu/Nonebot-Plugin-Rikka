@@ -154,7 +154,7 @@ def _build_render_stats_text(provider: str, query_seconds: float, draw_seconds: 
     return (
         f"数据来源: {source}\n"
         f"查询延迟: {_format_elapsed(query_seconds)}\n"
-        f"绘图用时: {_format_elapsed(draw_seconds)}\n"
+        f"绘图用时: {_format_elapsed(draw_seconds)}"
     )
 
 
@@ -178,7 +178,7 @@ async def _send_message(
     if at:
         response.append(At(flag="user", target=target))
     if message:
-        response += message
+        response += message.strip()
 
     if finish:
         await response.finish()
@@ -1008,7 +1008,7 @@ async def handle_bind_help(event: Event):
         "查分器绑定帮助:\n"
         ".bind 显示绑定信息和帮助文本\n"
         ".bind lxns <落雪咖啡屋的个人 API 密钥> 绑定落雪咖啡屋查分器\n"
-        ".bind divingfish 绑定水鱼查分器\n"
+        ".bind divingfish 绑定水鱼查分器"
     )
 
     await _send_message(user_id, help_text, finish=True)
