@@ -143,6 +143,8 @@ from .utils import get_chusong_by_id_or_alias, get_maisong_by_id_or_alias, is_fl
 renderer = MaiPicRenderer()
 chu_renderer = ChuPicRenderer()
 
+_RENDER_PENDING_TEXT = "少女祈祷中..."
+
 
 def _format_elapsed(seconds: float) -> str:
     ms = seconds * 1000
@@ -184,6 +186,14 @@ async def _send_message(
         await response.finish()
     else:
         await response.send()
+
+
+async def _send_render_pending(user_id: str) -> None:
+    """发送绘图前的等待提示；发送失败不影响后续正常出图。"""
+    try:
+        await _send_message(user_id, _RENDER_PENDING_TEXT)
+    except Exception as exc:
+        logger.debug(f"[{user_id}] 发送绘图等待提示失败，已忽略: {exc}")
 
 
 def catch_exception(reply_prefix: str = "发生了未知错误", reply_error: bool = True):
@@ -931,6 +941,7 @@ set_help_meta(alconna_recommend, available=is_song_tags_available)
 async def handle_help(event: Event):
     user_id = event.get_user_id()
     sections = build_help_sections()
+    await _send_render_pending(user_id)
 
     try:
         pic = await render_help(sections)
@@ -2129,6 +2140,7 @@ async def handle_mai_b50(
     logger.info(f"[{user_id}] 获取玩家 Best50, 查分器名称: {provider.provider}")
     logger.debug(f"[{user_id}] 1/4 获得用户鉴权凭证...")
     params = await provider.resolve_params(db_session, user_id)
+    await _send_render_pending(user_id)
 
     logger.debug(f"[{user_id}] 2/4 发起 API 请求玩家信息...")
     query_start = perf_counter()
@@ -2170,6 +2182,7 @@ async def handle_mai_ap50(
     logger.info(f"[{user_id}] 获取玩家 AP50, 查分器名称: {provider.provider}")
     logger.debug(f"[{user_id}] 1/4 获得用户鉴权凭证...")
     params = await provider.resolve_params(db_session, user_id, require_full_scores=True)
+    await _send_render_pending(user_id)
 
     logger.debug(f"[{user_id}] 2/4 发起 API 请求玩家信息...")
     query_start = perf_counter()
@@ -2230,6 +2243,7 @@ async def handle_mai_r50(
         return
     logger.debug(f"[{user_id}] 2/4 发起 API 请求玩家信息...")
     params = score_provider.ParamsType(friend_code=friend_code)
+    await _send_render_pending(user_id)
     query_start = perf_counter()
     player_info = await score_provider.fetch_player_info(params)
 
@@ -2271,6 +2285,7 @@ async def handle_pc50(
     logger.info(f"[{user_id}] 获取玩家 PC50, 查分器名称: {provider.provider}")
     logger.debug(f"[{user_id}] 1/4 获得用户鉴权凭证...")
     params = await provider.resolve_params(db_session, user_id, require_full_scores=True)
+    await _send_render_pending(user_id)
 
     logger.debug(f"[{user_id}] 2/4 发起 API 请求玩家信息...")
     query_start = perf_counter()
@@ -2309,6 +2324,7 @@ async def handle_n50(
     logger.info(f"[{user_id}] 获取玩家 N50, 查分器名称: {provider.provider}")
     logger.debug(f"[{user_id}] 1/5 获得用户鉴权凭证...")
     params = await provider.resolve_params(db_session, user_id, require_full_scores=True)
+    await _send_render_pending(user_id)
 
     logger.debug(f"[{user_id}] 2/5 发起 API 请求玩家信息...")
     query_start = perf_counter()
@@ -2362,10 +2378,14 @@ async def _send_mai_song_card(
     aliases = await MaiSongAliasORM.get_aliases(db_session, song.id)
     scores: Optional[list[PlayerMaiScore]] = None
     provider_key: Optional[str] = None
+    pending_elapsed = 0.0
 
     try:
         provider = await auto_get_score_provider(user_id, db_session)
         params = await provider.resolve_params(db_session, user_id)
+        pending_start = perf_counter()
+        await _send_render_pending(user_id)
+        pending_elapsed = perf_counter() - pending_start
         fetched = await provider.fetch_player_song_scores(params, song.id, song_type)
         if not fetched and fallback_to_standard and song_type == SongType.DX and song.difficulties.standard:
             std_fetched = await provider.fetch_player_song_scores(params, song.id, SongType.STANDARD)
@@ -2379,8 +2399,12 @@ async def _send_mai_song_card(
         if strict_scores:
             raise
         logger.debug(f"[{user_id}] 单曲附带成绩查询跳过: {exc}")
+        if pending_elapsed == 0.0:
+            pending_start = perf_counter()
+            await _send_render_pending(user_id)
+            pending_elapsed = perf_counter() - pending_start
 
-    query_elapsed = perf_counter() - query_start
+    query_elapsed = max(0.0, perf_counter() - query_start - pending_elapsed)
 
     draw_start = perf_counter()
     pic = await renderer.render_mai_player_song_info(
@@ -2690,6 +2714,7 @@ async def handle_scorelist(
     provider = await auto_get_score_provider(user_id, db_session)
     songs_map = await ensure_songs_cache(db_session)
     params = await provider.resolve_params(db_session, user_id, require_full_scores=True)
+    await _send_render_pending(user_id)
 
     logger.debug(f"[{user_id}] 2/4 发起 API 请求玩家信息...")
     query_start = perf_counter()
@@ -2743,6 +2768,7 @@ async def handle_scorelist(
 async def handle_mai_help(event: Event):
     user_id = event.get_user_id()
     sections = build_help_sections(root="mai")
+    await _send_render_pending(user_id)
 
     try:
         pic = await render_help(
@@ -3071,6 +3097,7 @@ async def handle_analysis(
     logger.info(f"[{user_id}] 获取玩家底力表, 查分器名称: {provider.provider}")
     logger.debug(f"[{user_id}] 1/4 获得用户鉴权凭证...")
     params = await provider.resolve_params(db_session, user_id, require_full_scores=True)
+    await _send_render_pending(user_id)
 
     logger.debug(f"[{user_id}] 2/4 发起 API 请求玩家信息与所有成绩")
     query_start = perf_counter()
@@ -3159,6 +3186,7 @@ async def handle_trend(
         return
 
     logger.debug(f"[{user_id}] 2/4 发起 API 请求玩家信息与全部版本的 Rating 趋势")
+    await _send_render_pending(user_id)
     query_start = perf_counter()
     player_info = await score_provider.fetch_player_info(score_provider.ParamsType(friend_code=friend_code))
     trends = await score_provider.fetch_player_trend(friend_code)
@@ -3215,6 +3243,7 @@ async def handle_recommend(
     logger.info(f"[{user_id}] 获取玩家推分推荐, 查分器名称: {provider.provider}")
     logger.debug(f"[{user_id}] 1/4 获得用户鉴权凭证...")
     params = await provider.resolve_params(db_session, user_id, require_full_scores=True)
+    await _send_render_pending(user_id)
 
     logger.debug(f"[{user_id}] 2/4 发起 API 请求玩家信息与所有成绩")
     query_start = perf_counter()
@@ -3256,9 +3285,10 @@ async def handle_maistatus(event: Event):
     except Exception as e:
         status_text = f"服务器状态检测失败：{e}"
 
-    await _send_message(user_id, status_text)
-
-    if not config.maistatus_url:
+    if config.maistatus_url:
+        await _send_message(user_id, f"{status_text}\n\n{_RENDER_PENDING_TEXT}")
+    else:
+        await _send_message(user_id, status_text)
         return
 
     logger.debug("正在尝试获取舞萌状态截图...")
@@ -3397,6 +3427,7 @@ async def _send_chu_song_card(
     aliases = await ChuSongAliasORM.get_aliases(db_session, song.id)
     scores: Optional[list[PlayerChuScore]] = None
     provider_key: Optional[str] = None
+    pending_elapsed = 0.0
 
     try:
         params: Optional[LXNSChuParams] = None
@@ -3410,6 +3441,9 @@ async def _send_chu_song_card(
                     qq=user_id,
                     user_key=bind_info.lxns_api_key,
                 )
+        pending_start = perf_counter()
+        await _send_render_pending(user_id)
+        pending_elapsed = perf_counter() - pending_start
         if params is not None:
             all_scores = await score_provider.fetch_player_scores(params)
             matched = [s for s in all_scores if s.song_id == song.id]
@@ -3422,8 +3456,12 @@ async def _send_chu_song_card(
         if strict_scores:
             raise
         logger.debug(f"[{user_id}] 单曲附带成绩查询跳过: {exc}")
+        if pending_elapsed == 0.0:
+            pending_start = perf_counter()
+            await _send_render_pending(user_id)
+            pending_elapsed = perf_counter() - pending_start
 
-    query_elapsed = perf_counter() - query_start
+    query_elapsed = max(0.0, perf_counter() - query_start - pending_elapsed)
 
     draw_start = perf_counter()
     pic = await chu_renderer.render_chu_player_song_info(
@@ -3446,6 +3484,7 @@ async def _send_chu_song_card(
 async def handle_chu_help(event: Event):
     user_id = event.get_user_id()
     sections = build_help_sections(root="chu")
+    await _send_render_pending(user_id)
 
     try:
         pic = await render_help(
@@ -3473,6 +3512,7 @@ async def handle_chu_b30(
     logger.info(f"[{user_id}] [中二节奏] 获取玩家 Best 30")
     logger.debug(f"[{user_id}] 1/3 获得用户鉴权凭证...")
     params = await _get_chu_params(db_session, user_id)
+    await _send_render_pending(user_id)
 
     logger.debug(f"[{user_id}] 2/3 发起 API 请求玩家 Best 30...")
     query_start = perf_counter()
@@ -3504,6 +3544,7 @@ async def handle_chu_r50(
 
     logger.info(f"[{user_id}] [中二节奏] 获取玩家 Recent 50")
     params = await _get_chu_params(db_session, user_id)
+    await _send_render_pending(user_id)
 
     query_start = perf_counter()
     player_info = await score_provider.fetch_player_info(params)
@@ -3538,6 +3579,7 @@ async def handle_chu_ap30(
 
     logger.info(f"[{user_id}] [中二节奏] 获取玩家 AP 50")
     params = await _get_chu_params(db_session, user_id)
+    await _send_render_pending(user_id)
 
     query_start = perf_counter()
     player_info = await score_provider.fetch_player_info(params)
@@ -3764,6 +3806,7 @@ async def handle_chu_scorelist(
     logger.debug(f"[{user_id}] 1/4 获得用户鉴权凭证...")
     params = await _get_chu_params(db_session, user_id, lxns_bind_required=True)
     logger.debug(f"[{user_id}] 1/4 鉴权参数: {params}")
+    await _send_render_pending(user_id)
 
     logger.debug(f"[{user_id}] 2/4 发起 API 请求玩家信息...")
     query_start = perf_counter()
