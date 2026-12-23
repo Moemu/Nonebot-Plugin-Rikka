@@ -27,11 +27,13 @@ async def get_browser():
 
     async with _init_lock:
         if _browser is not None:
+            if _browser.is_connected():
+                return _browser
             try:
-                if not _browser.is_closed():
-                    return _browser
-            except Exception:
-                _browser = None
+                await _browser.close()
+            except Exception as exc:
+                logger.debug(f"关闭已断开的 Chromium 浏览器失败: {exc}")
+            _browser = None
 
         logger.debug("启动 Chromium 浏览器以供 Playwright 使用...")
 

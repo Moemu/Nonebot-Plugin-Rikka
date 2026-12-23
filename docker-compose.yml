@@ -3,6 +3,9 @@ services:
     build: .
     container_name: nonebot-plugin-rikka
     restart: unless-stopped
+    # 渲染依赖 Chromium，限制单容器资源，避免异常时触发整机 OOM
+    mem_limit: 1536m
+    pids_limit: 512
     ports:
       - "${PORT:-8080}:8080"
     volumes:
