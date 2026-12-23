@@ -26,7 +26,6 @@
   - 舞萌DX: Best 50 / Recent 50 / ALL PERFECT 50 / 游玩次数 Top-50 / 拟合系数 Top-50, 指定条件下的乐曲列表，牌子进度，曲目信息查询，推分推荐，Rating 趋势等
   - 中二节奏: Best 30 / Recent 50 / ALL PERFECT 50, 指定条件下的成绩列表，曲目信息查询
   - 玄学功能实现：今日运势、计算推分推荐、玩家成分分析
-  - 自定义成绩图：自定义背景图、字体等
   - 同步成绩到落雪 / 水鱼查分器
 
 ## 指令列表🕹️
@@ -148,11 +147,11 @@
 | `static_resource_path`         | 自定义静态资源与缓存目录（启动时自动创建子目录）             | `str`                       | `static`                                 |
 | `lxns_developer_api_key`       | 落雪咖啡屋开发者密钥（两个开发者密钥二选一）                 | `Optional[str]`             | `None`                                   |
 | `divingfish_developer_api_key` | 水鱼查分器开发者密钥                                         | `Optional[str]`             | `None`                                   |
-| `enable_arcade_provider`       | 启用 Maimai.py 的机台源查询（需要将此值设置为 True 才可以查询 PC 数） | `bool`                      | `False`                                  |
+| `enable_arcade_provider`       | 启用机台源查询（需要将此值设置为 True 才可以查询 PC 数） | `bool`                      | `False`                                  |
 | `maistatus_url`                | 舞萌状态页地址，用于渲染 `.maistatus`                        | `Optional[str]`             | `https://status.snowy.moe/status/maimai` |
 | `scorelist_font_main`          | 成绩图主字体文件                                             | `Optional[str]`             | `None`                                   |
 | `scorelist_font_num`           | 成绩图数字字体文件                                           | `Optional[str]`             | `None`                                   |
-| `enable_subscribe_function`    | 启用机厅列表更新订阅功能（需要平台支持，建议在测试后使用）   | `bool`                      | `False`                                  |
+| `enable_subscribe_function`    | 启用机厅列表更新订阅功能（需要聊天平台支持bot自动发送消息，建议在测试后使用）   | `bool`                      | `False`                                  |
 
 有关 `enable_arcade_provider` 的说明: 部分功能需要连接至游戏服务器才可使用（比如 PC 数获取和水鱼查分器更新），但由于服务器对机房 IP 做出了限制，在部分网络环境下无法与官方服务器通信（使用 `.status` 命令以确认），因此此配置项默认为 `False` 并禁用相关功能。
 
