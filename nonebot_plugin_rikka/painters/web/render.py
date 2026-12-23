@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
@@ -61,7 +62,7 @@ def _clean_sync_date(raw: Optional[str]) -> Optional[str]:
         try:
             dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
             if dt.tzinfo is not None:
-                dt = dt.astimezone()
+                dt = dt.astimezone(ZoneInfo(config.timezone))
             return dt.strftime("%Y-%m-%d %H:%M")
         except ValueError:
             pass
@@ -75,7 +76,7 @@ def format_footer_time(
     timestamp: Optional[str] = None,
 ) -> str:
     """生成页脚右侧文本：``数据来源 落雪查分器(2026-12-16 21:40) · 绘制时间：2026-12-16 22:00``。"""
-    stamp = timestamp or datetime.now().strftime("%Y-%m-%d %H:%M")
+    stamp = timestamp or datetime.now(ZoneInfo(config.timezone)).strftime("%Y-%m-%d %H:%M")
     clean_sync = _clean_sync_date(sync_date)
     cn_name = PROVIDER_CN_NAMES.get(provider.lower(), provider) if provider else ("落雪查分器" if clean_sync else None)
     if cn_name:

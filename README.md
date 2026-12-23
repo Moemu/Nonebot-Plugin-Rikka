@@ -145,6 +145,7 @@
 | `log_level`                    | 接管全局日志时的控制台日志等级；未接管时由 NoneBot 全局配置决定 | `str`                       | `debug`                                  |
 | `override_global_logger`       | 是否接管 NoneBot 全局日志处理器（会移除默认处理器并改写全局控制台格式，仅建议单 Rikka Bot 环境开启） | `bool`                      | `False`                                  |
 | `static_resource_path`         | 自定义静态资源与缓存目录（启动时自动创建子目录）             | `str`                       | `static`                                 |
+| `timezone`                  | 绘图时间与数据同步时间使用的 IANA 时区名（如 `Asia/Shanghai`）                 | `str`                     | `Asia/Shanghai`                       |
 | `lxns_developer_api_key`       | 落雪咖啡屋开发者密钥（两个开发者密钥二选一）                 | `Optional[str]`             | `None`                                   |
 | `divingfish_developer_api_key` | 水鱼查分器开发者密钥                                         | `Optional[str]`             | `None`                                   |
 | `enable_arcade_provider`       | 启用机台源查询（需要将此值设置为 True 才可以查询 PC 数） | `bool`                      | `False`                                  |

@@ -1,5 +1,6 @@
 from pathlib import Path
 from typing import Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from nonebot import get_plugin_config
 from pydantic import BaseModel, validator
@@ -14,6 +15,8 @@ class Config(BaseModel):
     """添加别名需要管理员权限"""
     static_resource_path: str = str(Path() / "static")
     """静态资源路径"""
+    timezone: str = "Asia/Shanghai"
+    """绘图时间使用的 IANA 时区名"""
 
     lxns_developer_api_key: Optional[str] = None
     """落雪咖啡屋开发者密钥"""
@@ -49,6 +52,15 @@ class Config(BaseModel):
             raise ValueError(f"资源路径不是有效目录: {v}")
         p.mkdir(parents=True, exist_ok=True)
         return str(p.resolve())
+
+    @validator("timezone")
+    def validate_timezone(cls, v: str) -> str:
+        name = v.strip()
+        try:
+            ZoneInfo(name)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ValueError(f"无效的时区: {v}，请使用 IANA 时区名，例如 Asia/Shanghai") from None
+        return name
 
 
 config = get_plugin_config(Config)
