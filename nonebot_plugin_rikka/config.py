@@ -45,8 +45,9 @@ class Config(BaseModel):
     @validator("static_resource_path")
     def validate_static_resource_path(cls, v: str) -> str:
         p = Path(v)
-        if not p.exists() or not p.is_dir():
-            raise ValueError(f"资源文件夹: {v} 不存在！请下载静态资源文件或者重新配置静态资源文件路径")
+        if p.exists() and not p.is_dir():
+            raise ValueError(f"资源路径不是有效目录: {v}")
+        p.mkdir(parents=True, exist_ok=True)
         return str(p.resolve())
 
 
