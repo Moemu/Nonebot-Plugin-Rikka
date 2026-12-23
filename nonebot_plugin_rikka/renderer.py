@@ -1,5 +1,9 @@
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Coroutine, Iterable, Sequence
 from pathlib import Path
-from typing import Literal, Optional, Sequence
+from typing import Any, Literal, Optional
 
 from nonebot import logger
 from nonebot_plugin_orm import get_scoped_session
@@ -37,7 +41,21 @@ from .updater.resources import (
     download_mai_jacket,
     download_mai_plate,
     ensure_main_font,
+    prefetch_resources,
 )
+
+
+def _file_ready(path: Path) -> bool:
+    return path.exists() and path.stat().st_size > 0
+
+
+async def _safe_download(coro: Coroutine[Any, Any, Any], desc: str) -> bool:
+    try:
+        await coro
+        return True
+    except Exception as exc:
+        logger.error(f"下载{desc}失败: {exc}")
+        return False
 
 
 class MaiPicRenderer:
@@ -57,66 +75,103 @@ class MaiPicRenderer:
         self.static_dir = Path(static_dir or config.static_resource_path)
         self.default_viewport = {"width": default_width, "height": default_height}
 
+    @staticmethod
+    def _normalize_song_id(song_id: int) -> int:
+        if 10000 < song_id < 100000:
+            return song_id - 10000
+        if song_id > 100000:
+            return song_id - 100000
+        return song_id
+
+    def _find_existing_cover(self, base_id: int) -> Optional[str]:
+        cover = self.static_dir / "mai" / "cover" / f"{base_id}.png"
+        if _file_ready(cover):
+            return str(base_id)
+        dx_song_id = base_id + 10000
+        dx_cover = self.static_dir / "mai" / "cover" / f"{dx_song_id}.png"
+        if _file_ready(dx_cover):
+            return str(dx_song_id)
+        return None
+
     async def _ensure_cover(self, song_id: int) -> str:
         """
         确保封面资源存在
 
         :param song_id: 乐曲 id
         """
-        if 10000 < song_id < 100000:
-            song_id -= 10000
-        elif song_id > 100000:
-            song_id -= 100000
+        base_id = self._normalize_song_id(song_id)
+        if existing := self._find_existing_cover(base_id):
+            return existing
 
-        cover = Path(self.static_dir / "mai" / "cover" / f"{song_id}.png")
-        if cover.exists():
-            return str(song_id)
-
-        dx_song_id = song_id + 10000
-
-        dx_cover = Path(self.static_dir / "mai" / "cover" / f"{dx_song_id}.png")
-        if dx_cover.exists():
-            return str(dx_song_id)
-
-        logger.warning(f"乐曲 {song_id} 的封面不存在!尝试从服务器下载...")
-
-        try:
-            await download_mai_jacket(str(song_id))
-            return str(song_id)
-        except Exception as e:
-            logger.error(f"下载乐曲 {song_id} 封面失败: {e}")
+        logger.debug(f"乐曲 {base_id} 的封面不存在，尝试从服务器下载...")
+        if await _safe_download(
+            download_mai_jacket(str(base_id), save_dir=str(self.static_dir / "mai" / "cover")),
+            f"乐曲 {base_id} 封面",
+        ):
+            return str(base_id)
 
         return "0"  # 返回默认封面
 
-    async def _validate_profile_resources(self, player_info: PlayerMaiInfo) -> bool:
-        """确保主字体及玩家相关资源存在（头像/姓名框，未配置时拉取默认回退 ID）。"""
-        await ensure_main_font()
-
-        ok = True
+    def _build_profile_coros(self, player_info: Optional[PlayerMaiInfo]) -> list[Coroutine[Any, Any, Any]]:
+        coros: list[Coroutine[Any, Any, Any]] = [ensure_main_font()]
+        if player_info is None:
+            return coros
 
         icon_id = player_info.icon.id if player_info.icon else MAI_DEFAULT_ICON_ID
-        icon_path = Path(self.static_dir / "mai" / "icon" / f"{icon_id}.png")
-        has_legacy_icon = icon_id == MAI_DEFAULT_ICON_ID and (MAI_PIC_DIR / "UI_Icon_309503.png").exists()
-        if not icon_path.exists() and not has_legacy_icon:
-            logger.warning(f"头像资源 {icon_id} 不存在!尝试从服务器下载...")
-            try:
-                await download_mai_icon(str(icon_id))
-            except Exception as e:
-                logger.error(f"下载头像资源 {icon_id} 失败: {e}")
-                ok = False
+        icon_path = self.static_dir / "mai" / "icon" / f"{icon_id}.png"
+        has_legacy_icon = icon_id == MAI_DEFAULT_ICON_ID and _file_ready(MAI_PIC_DIR / "UI_Icon_309503.png")
+        if not _file_ready(icon_path) and not has_legacy_icon:
+            logger.debug(f"头像资源 {icon_id} 不存在，加入预取队列...")
+            coros.append(
+                _safe_download(
+                    download_mai_icon(str(icon_id), save_dir=str(self.static_dir / "mai" / "icon")),
+                    f"头像资源 {icon_id}",
+                )
+            )
 
         plate_id = player_info.name_plate.id if player_info.name_plate else MAI_DEFAULT_PLATE_ID
-        plate_path = Path(self.static_dir / "mai" / "plate" / f"{plate_id}.png")
-        has_legacy_plate = plate_id == MAI_DEFAULT_PLATE_ID and (MAI_PIC_DIR / "UI_Plate_300501.png").exists()
-        if not plate_path.exists() and not has_legacy_plate:
-            logger.warning(f"姓名框资源 {plate_id} 不存在!尝试从服务器下载...")
-            try:
-                await download_mai_plate(str(plate_id))
-            except Exception as e:
-                logger.error(f"下载姓名框资源 {plate_id} 失败: {e}")
-                ok = False
+        plate_path = self.static_dir / "mai" / "plate" / f"{plate_id}.png"
+        has_legacy_plate = plate_id == MAI_DEFAULT_PLATE_ID and _file_ready(MAI_PIC_DIR / "UI_Plate_300501.png")
+        if not _file_ready(plate_path) and not has_legacy_plate:
+            logger.debug(f"姓名框资源 {plate_id} 不存在，加入预取队列...")
+            coros.append(
+                _safe_download(
+                    download_mai_plate(str(plate_id), save_dir=str(self.static_dir / "mai" / "plate")),
+                    f"姓名框资源 {plate_id}",
+                )
+            )
 
-        return ok
+        return coros
+
+    def _build_cover_coros(self, song_ids: Iterable[int]) -> list[Coroutine[Any, Any, Any]]:
+        unique_ids = dict.fromkeys(self._normalize_song_id(sid) for sid in song_ids)
+        cover_dir = str(self.static_dir / "mai" / "cover")
+        coros: list[Coroutine[Any, Any, Any]] = []
+        for base_id in unique_ids:
+            if self._find_existing_cover(base_id) is None:
+                coros.append(
+                    _safe_download(
+                        download_mai_jacket(str(base_id), save_dir=cover_dir),
+                        f"乐曲 {base_id} 封面",
+                    )
+                )
+        return coros
+
+    async def _prefetch_assets(
+        self,
+        player_info: Optional[PlayerMaiInfo],
+        song_ids: Iterable[int] = (),
+        *,
+        label: str,
+    ) -> None:
+        # 头像与姓名框排在封面之前优先获取
+        coros = self._build_profile_coros(player_info) + self._build_cover_coros(song_ids)
+        await prefetch_resources(coros, label=label)
+
+    async def _validate_profile_resources(self, player_info: PlayerMaiInfo) -> bool:
+        """确保主字体及玩家相关资源存在（头像/姓名框，未配置时拉取默认回退 ID）。"""
+        results = await asyncio.gather(*self._build_profile_coros(player_info))
+        return all(r is not False for r in results[1:])
 
     async def _get_song_level_value(
         self, song_id: int, song_type: Literal["standard", "dx", "utage"], difficulty: int
@@ -145,6 +200,19 @@ class MaiPicRenderer:
 
         raise ValueError(f"请求的乐曲 {song_id}({song_type}) 中的难度 {difficulty} 不存在")
 
+    async def _fill_song_level_values(self, scores: Sequence[PlayerMaiScore], *, ignore_errors: bool = False) -> None:
+        for score in scores:
+            if ignore_errors and score.song_level_value:
+                continue
+            try:
+                score.song_level_value = await self._get_song_level_value(
+                    score.song_id, score.song_type.value, score.song_difficulty.value  # type: ignore
+                )
+            except Exception as exc:
+                if not ignore_errors:
+                    raise
+                logger.debug(f"跳过乐曲 {score.song_id} 定数补全: {exc}")
+
     async def render_mai_player_best50(
         self,
         player_best50: PlayerMaiB50,
@@ -156,16 +224,16 @@ class MaiPicRenderer:
         """
         渲染玩家 Best50 信息；传入 ``analysis`` 时在页面底部追加成分分析
         """
-        # Ensure covers
-        for score in player_best50.standard + player_best50.dx:
-            await self._ensure_cover(score.song_id)
-            if calc_song_level_value:
-                score.song_level_value = await self._get_song_level_value(
-                    score.song_id, score.song_type.value, score.song_difficulty.value  # type: ignore
-                )
-
-        # Ensure player assets
-        await self._validate_profile_resources(player_info)
+        all_scores = player_best50.standard + player_best50.dx
+        prefetch_task = self._prefetch_assets(
+            player_info,
+            (score.song_id for score in all_scores),
+            label="舞萌 B50 资源预取",
+        )
+        if calc_song_level_value:
+            await asyncio.gather(prefetch_task, self._fill_song_level_values(all_scores))
+        else:
+            await prefetch_task
 
         return await render_best50(player_info, player_best50, provider=provider, analysis=analysis)
 
@@ -179,19 +247,15 @@ class MaiPicRenderer:
         """
         渲染玩家具体成绩图
         """
-        # Ensure player assets
-        await self._validate_profile_resources(player_info)
-
-        # Ensure covers & constants
-        for score in scores[:50]:
-            await self._ensure_cover(score.song_id)
-            if not score.song_level_value:
-                try:
-                    score.song_level_value = await self._get_song_level_value(
-                        score.song_id, score.song_type.value, score.song_difficulty.value  # type: ignore
-                    )
-                except Exception as exc:
-                    logger.debug(f"跳过乐曲 {score.song_id} 定数补全: {exc}")
+        visible = scores[:50]
+        await asyncio.gather(
+            self._prefetch_assets(
+                player_info,
+                (score.song_id for score in visible),
+                label="舞萌成绩列表资源预取",
+            ),
+            self._fill_song_level_values(visible, ignore_errors=True),
+        )
 
         return await render_scorelist(player_info, scores, title or "PLAYER SCORES", provider=provider)
 
@@ -208,8 +272,7 @@ class MaiPicRenderer:
         """
         渲染单曲详情与游玩成绩合并卡
         """
-        await ensure_main_font()
-        await self._ensure_cover(song.id)
+        await self._prefetch_assets(None, (song.id,), label="舞萌单曲资源预取")
         return await render_mai_song(
             song,
             scores,
@@ -230,10 +293,11 @@ class MaiPicRenderer:
         """
         渲染玩家推分推荐
         """
-        # Ensure covers & player assets
-        for song in songs.old_version + songs.new_version:
-            await self._ensure_cover(song.song_id)
-        await self._validate_profile_resources(player_info)
+        await self._prefetch_assets(
+            player_info,
+            (song.song_id for song in songs.old_version + songs.new_version),
+            label="舞萌推分推荐资源预取",
+        )
 
         return await render_recommend(player_info, songs, min_dx_rating=min_dx_rating, provider=provider)
 
@@ -248,7 +312,6 @@ class MaiPicRenderer:
         """
         渲染玩家 DX Rating 趋势
         """
-        # Ensure player assets
         await self._validate_profile_resources(player_info)
 
         return await render_rating_trend(player_info, points, detailed=detailed, provider=provider)
@@ -275,38 +338,55 @@ class ChuPicRenderer:
     async def _ensure_cover(self, song_id: int) -> None:
         """确保中二节奏封面资源存在，不存在则从 LXNS 下载。"""
         cover = CHU_COVER_DIR / f"{song_id}.png"
-        if cover.exists():
+        if _file_ready(cover):
             return
-        logger.warning(f"乐曲 {song_id} 封面不存在，尝试下载...")
-        try:
-            await download_chu_jacket(str(song_id))
-        except Exception as e:
-            logger.error(f"下载乐曲 {song_id} 封面失败: {e}")
+        logger.debug(f"中二乐曲 {song_id} 封面不存在，尝试下载...")
+        await _safe_download(download_chu_jacket(str(song_id)), f"中二乐曲 {song_id} 封面")
 
-    async def _validate_player_resources(self, player_info: PlayerChuInfo) -> None:
-        """确保主字体及玩家相关资源存在（角色图标/名牌版，未配置时拉取默认角色 ID 0）。"""
-        await ensure_main_font()
+    def _build_player_coros(self, player_info: Optional[PlayerChuInfo]) -> list[Coroutine[Any, Any, Any]]:
+        coros: list[Coroutine[Any, Any, Any]] = [ensure_main_font()]
+        if player_info is None:
+            return coros
 
         character_id = player_info.character_id if player_info.character_id is not None else CHU_DEFAULT_CHARACTER_ID
         icon = CHU_ICON_DIR / f"{character_id}.png"
-        has_legacy_char = (
-            character_id == CHU_DEFAULT_CHARACTER_ID and (CHU_ICON_DIR / "CHU_UI_Character_0000_00_02.png").exists()
+        has_legacy_char = character_id == CHU_DEFAULT_CHARACTER_ID and _file_ready(
+            CHU_ICON_DIR / "CHU_UI_Character_0000_00_02.png"
         )
-        if not icon.exists() and not has_legacy_char:
-            logger.warning(f"角色图标 {character_id} 不存在，尝试下载...")
-            try:
-                await download_chu_icon(str(character_id))
-            except Exception as e:
-                logger.error(f"下载角色图标 {character_id} 失败: {e}")
+        if not _file_ready(icon) and not has_legacy_char:
+            logger.debug(f"角色图标 {character_id} 不存在，加入预取队列...")
+            coros.append(_safe_download(download_chu_icon(str(character_id)), f"角色图标 {character_id}"))
+
         if player_info.name_plate_id:
             plate_id = player_info.name_plate_id
             plate = CHU_PLATE_DIR / f"{plate_id}.png"
-            if not plate.exists():
-                logger.warning(f"名牌版 {plate_id} 不存在，尝试下载...")
-                try:
-                    await download_chu_plate(str(plate_id))
-                except Exception as e:
-                    logger.error(f"下载名牌版 {plate_id} 失败: {e}")
+            if not _file_ready(plate):
+                logger.debug(f"名牌版 {plate_id} 不存在，加入预取队列...")
+                coros.append(_safe_download(download_chu_plate(str(plate_id)), f"名牌版 {plate_id}"))
+
+        return coros
+
+    def _build_cover_coros(self, song_ids: Iterable[int]) -> list[Coroutine[Any, Any, Any]]:
+        unique_ids = dict.fromkeys(song_ids)
+        coros: list[Coroutine[Any, Any, Any]] = []
+        for song_id in unique_ids:
+            if not _file_ready(CHU_COVER_DIR / f"{song_id}.png"):
+                coros.append(_safe_download(download_chu_jacket(str(song_id)), f"中二乐曲 {song_id} 封面"))
+        return coros
+
+    async def _prefetch_assets(
+        self,
+        player_info: Optional[PlayerChuInfo],
+        song_ids: Iterable[int] = (),
+        *,
+        label: str,
+    ) -> None:
+        coros = self._build_player_coros(player_info) + self._build_cover_coros(song_ids)
+        await prefetch_resources(coros, label=label)
+
+    async def _validate_player_resources(self, player_info: PlayerChuInfo) -> None:
+        """确保主字体及玩家相关资源存在（角色图标/名牌版，未配置时拉取默认角色 ID 0）。"""
+        await asyncio.gather(*self._build_player_coros(player_info))
 
     async def render_chu_bests(self, player_info: PlayerChuInfo, bests: PlayerChuBests) -> bytes:
         """
@@ -316,12 +396,12 @@ class ChuPicRenderer:
         :param bests: Best 30 + Selection 10 + New 20 数据
         :return: PNG 图片字节流
         """
-        # 确保封面资源
-        for score in bests.bests + bests.selections + bests.new_bests:
-            await self._ensure_cover(score.song_id)
-
-        # 确保玩家资源
-        await self._validate_player_resources(player_info)
+        all_scores = bests.bests + bests.selections + bests.new_bests
+        await self._prefetch_assets(
+            player_info,
+            (score.song_id for score in all_scores),
+            label="中二 B30 资源预取",
+        )
 
         return await render_chu_bests_png(player_info, bests)
 
@@ -335,12 +415,11 @@ class ChuPicRenderer:
         """
         渲染玩家具体成绩图
         """
-        # Ensure player assets
-        await self._validate_player_resources(player_info)
-
-        # Ensure covers
-        for score in scores[:50]:
-            await self._ensure_cover(score.song_id)
+        await self._prefetch_assets(
+            player_info,
+            (score.song_id for score in scores[:50]),
+            label="中二成绩列表资源预取",
+        )
 
         return await render_chu_scorelist(player_info, scores, title or "PLAYER SCORES", provider=provider)
 
@@ -356,8 +435,7 @@ class ChuPicRenderer:
         """
         渲染中二节奏单曲详情与游玩成绩合并卡
         """
-        await ensure_main_font()
-        await self._ensure_cover(song.id)
+        await self._prefetch_assets(None, (song.id,), label="中二单曲资源预取")
         return await render_chu_song(
             song,
             scores,
